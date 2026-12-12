@@ -1,0 +1,17 @@
+/build/
+/src/CHANGELOG.md
+/src/fakeclasses/
+/profiles/
+/layouts/
+/runtime/
+*.amgp
+*.ini
+*.log
+*.user
+*.exe
+*.dll
+*.pdb
+*.qm
+.vs/
+.vscode/
+.idea/

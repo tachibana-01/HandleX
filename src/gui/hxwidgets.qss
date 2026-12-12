@@ -1,0 +1,85 @@
+/* HandleX 002 | 2026-12-12 | GPL-3.0-or-later */
+QDialog { background:#F4F7FC; color:#192641; }
+QDialog QLabel { color:#35496A; background:transparent; }
+QDialog QLabel:disabled, QDialog QCheckBox:disabled, QDialog QRadioButton:disabled { color:#94A2B8; }
+QDialog QFrame[frameShape="4"],QDialog QFrame[frameShape="5"] {color:#DFE6F2; border:0; background:#DFE6F2;}
+QDialog QFrame[frameShape="4"] {max-height:1px;}
+QDialog QWidget#hxSheet, QDialog QStackedWidget#hxPages {background:white; border:1px solid #DFE7F3; border-radius:12px;}
+QDialog QGroupBox {background:#FFFFFF; color:#263D63; border:1px solid #DFE7F2; border-radius:11px; margin-top:10px; padding:13px 5px 5px; font-weight:600;}
+QDialog QGroupBox::title {subcontrol-origin:margin;left:12px;padding:0 6px;}
+QDialog QPushButton, QDialog QToolButton {background:white; color:#2B4265; border:1px solid #D6E0EF; min-height:30px; padding:0 10px; border-radius:7px;}
+QDialog QPushButton[role="accent"], QDialog QPushButton:default {background:#345DE8; border-color:#345DE8; color:white;}
+QDialog QPushButton[role="remove"] {color:#BB4452;background:#FFF5F6;border-color:#F6CED3;}
+QDialog QPushButton:focus, QDialog QToolButton:focus {border-color:#7296FA;}
+QDialog QPushButton:hover, QDialog QToolButton:hover {background:#EDF3FF;color:#234FC5;border-color:#ADC3F9;}
+QDialog QPushButton:checked, QDialog QPushButton:pressed {background:#E3EDFF;color:#1E49C3; border-color:#97B6FF;}
+QDialog QPushButton:disabled, QDialog QToolButton:disabled {background:#F3F6FB; border-color:#E9EEF6; color:#95A4B9;}
+QDialog QDialogButtonBox QPushButton {min-width:64px;min-height:32px;}
+QDialog QCheckBox, QDialog QRadioButton {spacing:8px; min-height:22px; color:#2D4365;}
+QDialog QCheckBox::indicator,QDialog QRadioButton::indicator, QDialog QGroupBox::indicator {
+  width:15px;height:15px; border:1px solid #A8B8D2;border-radius:5px;background:white;}
+QDialog QRadioButton::indicator {border-radius:8px;}
+QDialog QCheckBox::indicator:hover,QDialog QRadioButton::indicator:hover {border-color:#345DE8;}
+QDialog QCheckBox::indicator:checked,QDialog QGroupBox::indicator:checked {background:#345DE8;border-color:#345DE8;image:url(:/images/hx-check.png);}
+QDialog QRadioButton::indicator:checked {background:#345DE8;border-color:#345DE8;image:url(:/images/hx-dot.png);}
+QDialog QCheckBox::indicator:disabled,QDialog QRadioButton::indicator:disabled {border-color:#D7E0EC;background:#EBF0F7;}
+QDialog QCheckBox::indicator:disabled:checked,QDialog QRadioButton::indicator:disabled:checked {background:#A3B4CA;}
+QDialog QComboBox,QDialog QAbstractSpinBox,QDialog QLineEdit,QDialog QTextEdit,QDialog QPlainTextEdit{
+ background:white; color:#233753; border:1px solid #D6E0EF; min-height:29px; border-radius:6px; padding:0 7px; selection-background-color:#345DE8;selection-color:white;}
+QDialog QComboBox {padding-right:23px;}
+QDialog QAbstractSpinBox {padding-right:19px;}
+QDialog QAbstractSpinBox QLineEdit, QDialog QComboBox QLineEdit {background:transparent;border:0;padding:0;min-height:0;}
+QDialog QLineEdit:focus,QDialog QAbstractSpinBox:focus,QDialog QTextEdit:focus,QDialog QComboBox:focus {border-color:#728FFF;}
+QDialog QComboBox:disabled,QDialog QAbstractSpinBox:disabled,QDialog QLineEdit:disabled {background:#F1F4F9;color:#93A1B6;border-color:#E4EAF2;}
+QComboBox::drop-down {width:24px;subcontrol-origin:border;subcontrol-position:center right;border:0;}
+QComboBox::down-arrow {image:url(:/images/hx-down.png);width:14px;height:14px;}
+QComboBox::drop-down:hover {background:#E6EEFF;border-radius:5px;}
+QAbstractSpinBox::up-button, QAbstractSpinBox::down-button {subcontrol-origin:border;width:19px;border:0;background:transparent;}
+QAbstractSpinBox::up-button {subcontrol-position:top right;}
+QAbstractSpinBox::down-button {subcontrol-position:bottom right;}
+QAbstractSpinBox::up-button:hover,QAbstractSpinBox::down-button:hover {background:#E6EEFF;border-radius:4px;}
+QAbstractSpinBox::up-arrow {image:url(:/images/hx-up.png);height:12px;width:12px;}
+QAbstractSpinBox::down-arrow {image:url(:/images/hx-down.png);height:12px;width:12px;}
+QDialog QAbstractItemView {outline:0;background:white;alternate-background-color:#F7F9FC; color:#2F4568; border:1px solid #DEE6F1;border-radius:8px;selection-color:#2149BC;selection-background-color:#E6EFFF;gridline-color:#ECF0F7;}
+QDialog QHeaderView::section {background:#F0F4FA;border:0; border-bottom:1px solid #E4EAF3; padding:7px;color:#52668B;}
+QDialog QListWidget::item {padding:5px;border-radius:5px;}
+QDialog QListWidget::item:hover {background:#F1F5FD;}
+QDialog QListWidget::item:selected {background:#E4EDFF;color:#254ECB;}
+QDialog QListWidget[nav="true"] {border:0;background:transparent;padding:0;}
+QDialog QListWidget[nav="true"]::item {padding:10px 9px; margin-bottom:4px;border-radius:8px; font-weight:500;}
+QDialog QListWidget[nav="true"]::item:selected {background:#DEE9FF;color:#214BCB;}
+QDialog QListWidget#slotListWidget {border:1px solid #DFE7F5;background:#F5F8FD;padding:2px;}
+QDialog QListWidget#slotListWidget::item {padding:0;border-radius:6px;}
+QDialog QListWidget#slotListWidget::item:selected {background:#DFEAFF;}
+QDialog QListWidget#slotListWidget QPushButton {padding:0 2px;min-height:25px;border-radius:5px;}
+QDialog QSlider::groove:horizontal {height:5px;background:#DDE6F4;border-radius:2px;}
+QDialog QSlider::sub-page:horizontal {background:#5077F0;border-radius:2px;}
+QDialog QSlider::handle:horizontal {width:12px;margin:-6px 0;background:white;border:2px solid #3560E7;border-radius:8px;}
+QDialog QSlider::handle:horizontal:disabled {border-color:#C0CDDF;}
+QDialog QTabWidget::pane {background:white;border:1px solid #DCE5F2;border-radius:10px;}
+QDialog QTabBar::tab {color:#556888;border:0;border-bottom:3px solid transparent;padding:9px 18px;margin-right:5px;}
+QDialog QTabBar::tab:selected {color:#254FCD;border-color:#345DE8;font-weight:600;}
+QDialog QTabBar::tab:hover {color:#345DE8;}
+QDialog QTabWidget#hxKeyTabs QWidget#hxKeySurface {background:white;}
+QDialog QTabWidget#hxKeyTabs QPushButton {padding:0 5px;min-height:28px;}
+QDialog QTabWidget#hxKeyTabs VirtualKeyPushButton {padding:0;min-height:26px;background:white;color:#253A60;border-bottom:2px solid #CEDAEB;}
+QDialog QTabWidget#hxKeyTabs VirtualKeyPushButton[modifierKey="true"] {background:#F0F4FA;color:#395172;}
+QDialog QTabWidget#hxKeyTabs VirtualKeyPushButton:hover {background:#E5EEFF;border-color:#83A4F8;color:#2151D4;}
+QDialog QTabWidget#hxKeyTabs VirtualKeyPushButton:pressed {background:#345DE8;color:white;}
+QDialog QTabWidget#hxKeyTabs VirtualMousePushButton {background:#F3F7FD;min-height:34px;border-color:#E5EBF6;}
+QDialog QTabWidget#hxKeyTabs VirtualMousePushButton:hover {background:#E4EDFF;border-color:#9BB4FF;color:#254ECB;}
+QDialog QScrollArea {background:transparent;border:0;}
+QScrollBar:vertical {width:9px;background:transparent;border:0;margin:0;}
+QScrollBar:horizontal {height:9px;background:transparent;border:0;margin:0;}
+QScrollBar::handle {background:#CBD6E7;border-radius:4px;min-height:28px;min-width:28px;}
+QScrollBar::handle:hover {background:#97AECE;}
+QScrollBar::add-line,QScrollBar::sub-line {height:0;width:0;border:none;}
+QScrollBar::add-page,QScrollBar::sub-page {background:transparent;}
+QMenu,QComboBox QAbstractItemView {background:white;color:#243B60;border:1px solid #DCE3EF;padding:5px;selection-background-color:#EAF0FF;selection-color:#264CD0;outline:0;}
+QMenu::item {padding:8px 26px 8px 10px;border-radius:6px;}
+QMenu::item:selected {background:#EAF0FF;color:#284FC7;}
+QMenu::item:disabled {color:#A0ACBD;}
+QMenu::separator {height:1px;background:#E8EDF5;margin:5px;}
+QMenu::right-arrow {image:url(:/images/hx-next.png);}
+QMenu::indicator:checked {background:#345DE8;border-radius:4px;image:url(:/images/hx-check.png);width:15px;height:15px;}
+QToolTip {background:#192A47;color:white;padding:6px 9px;border:0;}

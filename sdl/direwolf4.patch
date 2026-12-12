@@ -1,0 +1,585 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index e45b53e..b2fb5a2 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -1983,7 +1983,7 @@ elseif(WINDOWS)
+ 
+   # Libraries for Win32 native and MinGW
+   if(NOT WINDOWS_STORE)
+-    list(APPEND EXTRA_LIBS kernel32 user32 gdi32 winmm imm32 ole32 oleaut32 version uuid advapi32 setupapi shell32)
++    list(APPEND EXTRA_LIBS kernel32 user32 gdi32 winmm imm32 ole32 oleaut32 version uuid advapi32 setupapi shell32 cfgmgr32)
+   endif()
+ 
+   if(WINDOWS_STORE)
+diff --git a/src/joystick/SDL_gamecontroller.c b/src/joystick/SDL_gamecontroller.c
+index 36e521e..7a5d5fd 100644
+--- a/src/joystick/SDL_gamecontroller.c
++++ b/src/joystick/SDL_gamecontroller.c
+@@ -663,6 +663,12 @@ static ControllerMapping_t *SDL_CreateMappingForRAWINPUTController(SDL_JoystickG
+ 
+     SDL_strlcpy(mapping_string, "none,*,", sizeof(mapping_string));
+     SDL_strlcat(mapping_string, "a:b0,b:b1,x:b2,y:b3,back:b6,guide:b10,start:b7,leftstick:b8,rightstick:b9,leftshoulder:b4,rightshoulder:b5,dpup:h0.1,dpdown:h0.4,dpleft:h0.8,dpright:h0.2,leftx:a0,lefty:a1,rightx:a2,righty:a3,lefttrigger:a4,righttrigger:a5,", sizeof(mapping_string));
++    if (guid.data[15] == 0xD4) { /* HandleX: verified Direwolf 4 receiver */
++        SDL_strlcat(mapping_string, "paddle1:b11,paddle2:b12,", sizeof(mapping_string));
++        if (guid.data[14] == 'd') { /* Vendor HID in blue LED mode */
++            SDL_strlcat(mapping_string, "paddle3:b13,paddle4:b14,", sizeof(mapping_string));
++        }
++    }
+ 
+     return SDL_PrivateAddMappingForGUID(guid, mapping_string, &existing, SDL_CONTROLLER_MAPPING_PRIORITY_DEFAULT);
+ }
+@@ -775,7 +781,7 @@ static ControllerMapping_t *SDL_PrivateGetControllerMappingForGUID(SDL_JoystickG
+ #endif
+     if (SDL_IsJoystickHIDAPI(guid)) {
+         mapping = SDL_CreateMappingForHIDAPIController(guid);
+-    } else if (SDL_IsJoystickRAWINPUT(guid)) {
++    } else if (SDL_IsJoystickRAWINPUT(guid) || (guid.data[14] == 'd' && guid.data[15] == 0xD4)) {
+         mapping = SDL_CreateMappingForRAWINPUTController(guid);
+     } else if (SDL_IsJoystickWGI(guid)) {
+         mapping = SDL_CreateMappingForWGIController(guid);
+diff --git a/src/joystick/windows/SDL_dinputjoystick.c b/src/joystick/windows/SDL_dinputjoystick.c
+index 73c2605..1470042 100644
+--- a/src/joystick/windows/SDL_dinputjoystick.c
++++ b/src/joystick/windows/SDL_dinputjoystick.c
+@@ -31,6 +31,8 @@
+ #include "SDL_rawinputjoystick_c.h"
+ #include "SDL_xinputjoystick_c.h"
+ #include "../hidapi/SDL_hidapijoystick_c.h"
++#include "SDL_hidapi.h"
++#include <cfgmgr32.h>
+ 
+ #ifndef DIDFT_OPTIONAL
+ #define DIDFT_OPTIONAL 0x80000000
+@@ -448,6 +450,65 @@ static int GetSteamVirtualGamepadSlot(Uint16 vendor_id, Uint16 product_id, const
+     return slot;
+ }
+ 
++/* HandleX: Windows can cache a different Flydigi model name in DirectInput.
++   Read the actual HID product string before giving the pad a distinct GUID. */
++static SDL_hid_device *DirewolfOpenHID(const char *path)
++{
++    WCHAR product[128];
++    SDL_hid_device *hid = SDL_hid_open_path(path, 0);
++    if (hid && (SDL_hid_get_product_string(hid, product, SDL_arraysize(product)) < 0 ||
++                lstrcmpiW(product, L"Flydigi Direwolf 4") != 0)) {
++        SDL_hid_close(hid);
++        return NULL;
++    }
++    return hid;
++}
++
++/* MI_00 -> USB interface -> composite receiver -> MI_02 -> vendor HID.
++   Never pair by VID/PID alone, or assume a fixed hub port or instance suffix. */
++static SDL_hid_device *DirewolfOpenSibling(const char *pad_path)
++{
++    static GUID hid_guid = { 0x4d1e55b2, 0xf16f, 0x11cf, { 0x88, 0xcb, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30 } };
++    static const char prefix[] = "USB\\VID_04B4&PID_2412&MI_02\\";
++    char id[MAX_DEVICE_ID_LEN], *part;
++    WCHAR collection[MAX_DEVICE_ID_LEN], path[512];
++    DEVINST pad, iface, receiver, child, hid;
++    if (SDL_strlcpy(id, pad_path + 4, sizeof(id)) >= sizeof(id)) {
++        return NULL;
++    }
++    part = SDL_strrchr(id, '#');
++    if (!part) {
++        return NULL;
++    }
++    *part = '\0';
++    while ((part = SDL_strchr(id, '#')) != NULL) {
++        *part = '\\';
++    }
++    if (CM_Locate_DevNodeA(&pad, id, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS ||
++        CM_Get_Parent(&iface, pad, 0) != CR_SUCCESS ||
++        CM_Get_Parent(&receiver, iface, 0) != CR_SUCCESS ||
++        CM_Get_Child(&child, receiver, 0) != CR_SUCCESS) {
++        return NULL;
++    }
++    do {
++        if (CM_Get_Device_IDA(child, id, SDL_arraysize(id), 0) == CR_SUCCESS &&
++            SDL_strncasecmp(id, prefix, sizeof(prefix) - 1) == 0 &&
++            CM_Get_Child(&hid, child, 0) == CR_SUCCESS &&
++            /* The ANSI interface-list conversion intermittently fails even
++               on a present, readable collection. Keep the PnP lookup wide
++               and convert just the resolved path to SDL's UTF-8 form. */
++            CM_Get_Device_IDW(hid, collection, SDL_arraysize(collection), 0) == CR_SUCCESS &&
++            CM_Get_Device_Interface_ListW(&hid_guid, collection, path, SDL_arraysize(path),
++                                          CM_GET_DEVICE_INTERFACE_LIST_PRESENT) == CR_SUCCESS && path[0]) {
++            char *utf8 = WIN_StringToUTF8W(path);
++            SDL_hid_device *dev = utf8 ? DirewolfOpenHID(utf8) : NULL;
++            SDL_free(utf8);
++            return dev;
++        }
++    } while (CM_Get_Sibling(&child, child, 0) == CR_SUCCESS);
++    return NULL;
++}
++
+ /* helper function for direct input, gets called for each connected joystick */
+ static BOOL CALLBACK EnumJoystickDetectCallback(LPCDIDEVICEINSTANCE pDeviceInstance, LPVOID pContext)
+ {
+@@ -516,6 +577,17 @@ static BOOL CALLBACK EnumJoystickDetectCallback(LPCDIDEVICEINSTANCE pDeviceInsta
+         pNewJoystick->guid = SDL_CreateJoystickGUID(SDL_HARDWARE_BUS_BLUETOOTH, vendor, product, version, NULL, name, 0, 0);
+     }
+ 
++    if (vendor == 0x04b4 && product == 0x2412 && SDL_strstr(hidPath, "&MI_00#")) {
++        SDL_hid_device *pad = DirewolfOpenHID(hidPath);
++        if (pad) {
++            SDL_hid_close(pad);
++            SDL_free(pNewJoystick->joystickname);
++            pNewJoystick->joystickname = SDL_strdup("Flydigi Direwolf 4 (HID)");
++            CHECK(pNewJoystick->joystickname);
++            pNewJoystick->guid = SDL_CreateJoystickGUID(SDL_HARDWARE_BUS_USB, vendor, product, version,
++                                                       NULL, pNewJoystick->joystickname, 'd', 0xD4);
++        }
++    }
+     CHECK(!SDL_ShouldIgnoreJoystick(pNewJoystick->joystickname, pNewJoystick->guid));
+ 
+ #ifdef SDL_JOYSTICK_HIDAPI
+@@ -747,6 +819,15 @@ int SDL_DINPUT_JoystickOpen(SDL_Joystick *joystick, JoyStick_DeviceData *joystic
+     HRESULT result;
+     DIPROPDWORD dipdw;
+ 
++    if (joystickdevice->guid.data[14] == 'd' && joystickdevice->guid.data[15] == 0xD4) {
++        SDL_strlcpy(joystick->hwdata->direwolf_pad_path, joystickdevice->path,
++                    sizeof(joystick->hwdata->direwolf_pad_path));
++        joystick->nbuttons = 15;
++        joystick->naxes = 6;
++        joystick->nhats = 1;
++        return 0;
++    }
++
+     joystick->hwdata->buffered = SDL_TRUE;
+     joystick->hwdata->Capabilities.dwSize = sizeof(DIDEVCAPS);
+ 
+@@ -1121,10 +1202,99 @@ static void UpdateDINPUTJoystickState_Buffered(SDL_Joystick *joystick)
+     }
+ }
+ 
++/* HandleX: MI_02 04 FE bitfields measured on the 2.4 GHz Direwolf 4.
++   MI_00 latches Fn on alternating presses and omits Turbo. Ignore that state. */
++static void DirewolfHIDState(SDL_Joystick *joystick, const Uint8 *report)
++{
++    static const Uint8 buttons[][2] = {
++        { 9, 0x10 }, { 9, 0x20 }, { 9, 0x80 }, { 10, 0x01 }, /* ABXY */
++        { 10, 0x04 }, { 10, 0x08 }, { 9, 0x40 }, { 10, 0x02 }, /* LB RB View Menu */
++        { 10, 0x40 }, { 10, 0x80 }, { 8, 0x08 }, /* stick clicks and Home */
++        { 7, 0x04 }, { 7, 0x08 }, { 8, 0x02 }, { 8, 0x01 } /* M1 M2 Turbo Fn */
++    };
++    Uint8 state[] = { report[7], report[8], report[9], report[10],
++                      report[17], report[19], report[21], report[22], report[23], report[24] };
++    struct joystick_hwdata *ctx = joystick->hwdata;
++    unsigned int i;
++    if (SDL_memcmp(ctx->direwolf_state, state, sizeof(state)) == 0) {
++        return;
++    }
++    SDL_memcpy(ctx->direwolf_state, state, sizeof(state));
++    for (i = 0; i < SDL_arraysize(buttons); ++i) {
++        SDL_PrivateJoystickButton(joystick, i, (report[buttons[i][0]] & buttons[i][1]) ? SDL_PRESSED : SDL_RELEASED);
++    }
++    SDL_PrivateJoystickHat(joystick, 0, report[9] & 0x0f);
++    for (i = 0; i < 4; ++i) {
++        /* Centre 0x7f, Y increases downward. Preserve both signed endpoints. */
++        int value = state[4 + i] - 127;
++        SDL_PrivateJoystickAxis(joystick, i, value < 0 ? value * 32768 / 127 : value * 32767 / 128);
++    }
++    SDL_PrivateJoystickAxis(joystick, 4, report[23] * 257 - 32768);
++    SDL_PrivateJoystickAxis(joystick, 5, report[24] * 257 - 32768);
++}
++
++static void DirewolfHIDUpdate(SDL_Joystick *joystick)
++{
++    struct joystick_hwdata *ctx = joystick->hwdata;
++    Uint64 now = SDL_GetTicks64();
++    Uint8 report[64];
++    int count;
++    if (!ctx->direwolf_hid && now >= ctx->direwolf_next_open) {
++        if (!ctx->direwolf_next_open) {
++            ctx->direwolf_link.notify_at = now + 150; /* allow the first asynchronous read */
++        }
++        ctx->direwolf_hid = DirewolfOpenSibling(ctx->direwolf_pad_path);
++        ctx->direwolf_next_open = now + 1000;
++        ctx->direwolf_reopen_at = now + 1500;
++        ctx->direwolf_valid_until = 0;
++    }
++    /* Drain queued edges, including a press and release between two SDL polls. */
++    for (count = 0; ctx->direwolf_hid && count < 128; ++count) {
++        int n = SDL_hid_read_timeout(ctx->direwolf_hid, report, sizeof(report), 0);
++        if (n < 0) {
++            SDL_hid_close(ctx->direwolf_hid);
++            ctx->direwolf_hid = NULL;
++            ctx->direwolf_next_open = now + 1000;
++            break;
++        }
++        if (n == 0) {
++            break;
++        }
++        if (n == 32 && report[0] == 0x04 && report[1] == 0xfe) {
++            /* Static input is still a heartbeat. Do this before deduplication. */
++            ctx->direwolf_valid_until = now + 150;
++            ctx->direwolf_reopen_at = now + 1500;
++            DirewolfNotify(&ctx->direwolf_link, joystick->instance_id, 2, now);
++            DirewolfHIDState(joystick, report);
++        }
++    }
++    if (!ctx->direwolf_hid || !ctx->direwolf_valid_until || now > ctx->direwolf_valid_until) {
++        if (!ctx->direwolf_hid || ctx->direwolf_link.state || now >= ctx->direwolf_link.notify_at) {
++            DirewolfNotify(&ctx->direwolf_link, joystick->instance_id, 1, now);
++        }
++        SDL_zeroa(report);
++        report[17] = report[19] = report[21] = report[22] = 127;
++        DirewolfHIDState(joystick, report);
++        /* A pending Windows read can keep returning zero after a radio or
++           power transition. Cancel it and resolve the sibling again on the
++           next poll, at most once per 1.5 s of uninterrupted silence. */
++        if (ctx->direwolf_hid && now >= ctx->direwolf_reopen_at) {
++            SDL_hid_close(ctx->direwolf_hid);
++            ctx->direwolf_hid = NULL;
++            ctx->direwolf_next_open = now;
++        }
++    }
++}
++
+ void SDL_DINPUT_JoystickUpdate(SDL_Joystick *joystick)
+ {
+     HRESULT result;
+ 
++    if (joystick->hwdata->direwolf_pad_path[0]) {
++        DirewolfHIDUpdate(joystick);
++        return;
++    }
++
+     result = IDirectInputDevice8_Poll(joystick->hwdata->InputDevice);
+     if (result == DIERR_INPUTLOST || result == DIERR_NOTACQUIRED) {
+         IDirectInputDevice8_Acquire(joystick->hwdata->InputDevice);
+@@ -1147,6 +1317,12 @@ void SDL_DINPUT_JoystickUpdate(SDL_Joystick *joystick)
+ 
+ void SDL_DINPUT_JoystickClose(SDL_Joystick *joystick)
+ {
++    if (joystick->hwdata->direwolf_pad_path[0]) {
++        if (joystick->hwdata->direwolf_hid) {
++            SDL_hid_close(joystick->hwdata->direwolf_hid);
++        }
++        return;
++    }
+     if (joystick->hwdata->ffeffect_ref) {
+         IDirectInputEffect_Unload(joystick->hwdata->ffeffect_ref);
+         joystick->hwdata->ffeffect_ref = NULL;
+diff --git a/src/joystick/windows/SDL_direwolflink.h b/src/joystick/windows/SDL_direwolflink.h
+new file mode 100644
+index 0000000..b186ad4
+--- /dev/null
++++ b/src/joystick/windows/SDL_direwolflink.h
+@@ -0,0 +1,30 @@
++/* HandleX 006, 2026-12-12. Local SDL extension under the SDL zlib license.
++   The receiver and its radio stream have independent lifetimes. */
++#ifndef SDL_direwolflink_h_
++#define SDL_direwolflink_h_
++
++typedef struct DirewolfLink
++{
++    Uint64 notify_at;
++    Uint8 state;
++} DirewolfLink;
++
++/* A changed state precedes the next input edge. Repeat it at low frequency
++   so flushing the SDL queue during startup cannot leave a stale indicator.
++   The application owns this private event. No pointers cross the queue. */
++static SDL_INLINE void DirewolfNotify(DirewolfLink *link, Uint32 instance, Uint8 state, Uint64 now)
++{
++    if (state != link->state || now >= link->notify_at) {
++        SDL_Event event;
++        SDL_zero(event);
++        event.type = SDL_USEREVENT;
++        event.user.windowID = instance;
++        event.user.code = 0x48584C00 + state; /* 1: missing reports, 2: valid stream */
++        if (SDL_PushEvent(&event) == 1) {
++            link->state = state;
++            link->notify_at = now + 2000;
++        }
++    }
++}
++
++#endif /* SDL_direwolflink_h_ */
+diff --git a/src/joystick/windows/SDL_rawinputjoystick.c b/src/joystick/windows/SDL_rawinputjoystick.c
+index cd958b1..9a78fef 100644
+--- a/src/joystick/windows/SDL_rawinputjoystick.c
++++ b/src/joystick/windows/SDL_rawinputjoystick.c
+@@ -44,6 +44,13 @@
+ #include "../../core/windows/SDL_hid.h"
+ #include "../hidapi/SDL_hidapijoystick_c.h"
+ 
++/* HandleX alteration: use the existing XUSB interface for the Direwolf 4 PC-mode receiver. */
++#if defined(__WIN32__) && !defined(__WINRT__) && !defined(__WINGDK__)
++#include <cfgmgr32.h>
++#include "SDL_direwolflink.h"
++#define SDL_HANDLEX_DIREWOLF4
++#endif
++
+ /* SDL_JOYSTICK_RAWINPUT_XINPUT is disabled because using XInput at the same time as
+    raw input will turn off the Xbox Series X controller when it is connected via the
+    Xbox One Wireless Adapter.
+@@ -113,6 +120,9 @@ typedef struct _SDL_RAWINPUT_Device
+     SDL_atomic_t refcount;
+     char *name;
+     char *path;
++#ifdef SDL_HANDLEX_DIREWOLF4
++    char *direwolf_xusb_path;
++#endif
+     Uint16 vendor_id;
+     Uint16 product_id;
+     Uint16 version;
+@@ -131,6 +141,11 @@ typedef struct _SDL_RAWINPUT_Device
+ 
+ struct joystick_hwdata
+ {
++#ifdef SDL_HANDLEX_DIREWOLF4
++    HANDLE direwolf_xusb;
++    Uint64 direwolf_next_open;
++    DirewolfLink direwolf_link;
++#endif
+     SDL_bool is_xinput;
+     SDL_bool is_xboxone;
+     PHIDP_PREPARSED_DATA preparsed_data;
+@@ -818,6 +833,9 @@ static void RAWINPUT_ReleaseDevice(SDL_RAWINPUT_Device *device)
+ #endif /* SDL_JOYSTICK_RAWINPUT_XINPUT */
+ 
+     if (SDL_AtomicDecRef(&device->refcount)) {
++#ifdef SDL_HANDLEX_DIREWOLF4
++        SDL_free(device->direwolf_xusb_path);
++#endif
+         SDL_free(device->preparsed_data);
+         SDL_free(device->name);
+         SDL_free(device->path);
+@@ -850,6 +868,131 @@ static int GetSteamVirtualGamepadSlot(Uint16 vendor_id, Uint16 product_id, const
+     return slot;
+ }
+ 
++#ifdef SDL_HANDLEX_DIREWOLF4
++/* Raw Input identifies the synthetic HID child. Walk its PnP ancestry before
++   opening XUSB, because 045e:028e is shared with genuine Xbox controllers. */
++static char *DirewolfXusbPath(const char *hid_path)
++{
++    static GUID xusb_guid = { 0xec87f1e3, 0xc13b, 0x4100, { 0xb5, 0xf7, 0x8b, 0x84, 0xd5, 0x42, 0x60, 0xcb } };
++    /* Windows may assign a different IG number when the receiver reconnects. */
++    static const char hid_prefix[] = "\\\\?\\HID#VID_045E&PID_028E&IG_";
++    static const WCHAR receiver_id[] = L"USB\\VID_045E&PID_028E\\Flydigi_Direwolf_4";
++    char instance[MAX_DEVICE_ID_LEN];
++    WCHAR receiver_instance[MAX_DEVICE_ID_LEN];
++    WCHAR interface_path[512];
++    char *part;
++    DEVINST node, controller_interface, receiver;
++
++    if (SDL_strncasecmp(hid_path, hid_prefix, sizeof(hid_prefix) - 1) != 0 ||
++        SDL_strlcpy(instance, hid_path + 4, sizeof(instance)) >= sizeof(instance)) {
++        return NULL;
++    }
++    part = SDL_strchr(instance, '#');
++    if (!part) {
++        return NULL;
++    }
++    *part++ = '\\';
++    part = SDL_strchr(part, '#');
++    if (!part) {
++        return NULL;
++    }
++    *part++ = '\\';
++    part = SDL_strchr(part, '#');
++    if (!part) {
++        return NULL;
++    }
++    *part = '\0';
++
++    if (CM_Locate_DevNodeA(&node, instance, CM_LOCATE_DEVNODE_NORMAL) != CR_SUCCESS ||
++        CM_Get_Parent(&controller_interface, node, 0) != CR_SUCCESS ||
++        CM_Get_Parent(&receiver, controller_interface, 0) != CR_SUCCESS ||
++        CM_Get_Device_IDW(receiver, receiver_instance, SDL_arraysize(receiver_instance), 0) != CR_SUCCESS ||
++        lstrcmpiW(receiver_instance, receiver_id) != 0 ||
++        CM_Get_Device_Interface_ListW(&xusb_guid, receiver_instance, interface_path,
++                                      SDL_arraysize(interface_path), CM_GET_DEVICE_INTERFACE_LIST_PRESENT) != CR_SUCCESS ||
++        !interface_path[0]) {
++        return NULL;
++    }
++    return WIN_StringToUTF8W(interface_path);
++}
++
++static Sint16 DirewolfReadAxis(const Uint8 *bytes)
++{
++    Uint16 value;
++    SDL_memcpy(&value, bytes, sizeof(value));
++    return (Sint16)SDL_SwapLE16(value);
++}
++
++static void DirewolfUpdate(SDL_Joystick *joystick)
++{
++    static const Uint16 button_masks[] = {
++        0x1000, 0x2000, 0x4000, 0x8000, 0x0100, 0x0200,
++        0x0020, 0x0010, 0x0040, 0x0080, 0x0400
++    };
++    RAWINPUT_DeviceContext *ctx = joystick->hwdata;
++    Uint8 request[] = { 1, 1, 0 }; /* Get state v1.1, device index zero on this interface. */
++    Uint8 report[29];
++    DWORD received = 0;
++    Uint16 buttons;
++    Uint8 hat = SDL_HAT_CENTERED;
++    unsigned int i;
++
++    if (!ctx->direwolf_xusb && SDL_GetTicks64() >= ctx->direwolf_next_open) {
++        HANDLE handle = CreateFileA(ctx->device->direwolf_xusb_path, GENERIC_READ | GENERIC_WRITE,
++                                   FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
++        if (handle == INVALID_HANDLE_VALUE) {
++            ctx->direwolf_next_open = SDL_GetTicks64() + 1000;
++        } else {
++            ctx->direwolf_xusb = handle;
++        }
++    }
++
++    SDL_zeroa(report);
++    if (ctx->direwolf_xusb &&
++        !DeviceIoControl(ctx->direwolf_xusb, 0x8000E00C, request, sizeof(request),
++                         report, sizeof(report), &received, NULL)) {
++        CloseHandle(ctx->direwolf_xusb);
++        ctx->direwolf_xusb = NULL;
++        ctx->direwolf_next_open = SDL_GetTicks64() + 1000;
++    }
++    if (!ctx->direwolf_xusb || received != sizeof(report) || report[2] != 1) {
++        /* Radios can disconnect before the Windows device removal event. */
++        DirewolfNotify(&ctx->direwolf_link, joystick->instance_id, 1, SDL_GetTicks64());
++        SDL_zeroa(report);
++    } else {
++        DirewolfNotify(&ctx->direwolf_link, joystick->instance_id, 2, SDL_GetTicks64());
++    }
++
++    buttons = (Uint16)DirewolfReadAxis(report + 11);
++    for (i = 0; i < SDL_arraysize(button_masks); ++i) {
++        SDL_PrivateJoystickButton(joystick, i, (buttons & button_masks[i]) ? SDL_PRESSED : SDL_RELEASED);
++    }
++    /* Receiver report byte 19 is byte 28 of the driver's state reply. */
++    SDL_PrivateJoystickButton(joystick, 11, (report[28] & 0x04) ? SDL_PRESSED : SDL_RELEASED); /* M1 */
++    SDL_PrivateJoystickButton(joystick, 12, (report[28] & 0x08) ? SDL_PRESSED : SDL_RELEASED); /* M2 */
++
++    if (buttons & 0x0001) {
++        hat |= SDL_HAT_UP;
++    }
++    if (buttons & 0x0002) {
++        hat |= SDL_HAT_DOWN;
++    }
++    if (buttons & 0x0004) {
++        hat |= SDL_HAT_LEFT;
++    }
++    if (buttons & 0x0008) {
++        hat |= SDL_HAT_RIGHT;
++    }
++    SDL_PrivateJoystickHat(joystick, 0, hat);
++    SDL_PrivateJoystickAxis(joystick, 0, DirewolfReadAxis(report + 15));
++    SDL_PrivateJoystickAxis(joystick, 1, ~DirewolfReadAxis(report + 17));
++    SDL_PrivateJoystickAxis(joystick, 2, DirewolfReadAxis(report + 19));
++    SDL_PrivateJoystickAxis(joystick, 3, ~DirewolfReadAxis(report + 21));
++    SDL_PrivateJoystickAxis(joystick, 4, report[13] * 257 - 32768);
++    SDL_PrivateJoystickAxis(joystick, 5, report[14] * 257 - 32768);
++}
++#endif /* SDL_HANDLEX_DIREWOLF4 */
++
+ static void RAWINPUT_AddDevice(HANDLE hDevice)
+ {
+ #define CHECK(expression)  \
+@@ -930,6 +1073,18 @@ static void RAWINPUT_AddDevice(HANDLE hDevice)
+ 
+     device->path = SDL_strdup(dev_name);
+ 
++#ifdef SDL_HANDLEX_DIREWOLF4
++    device->direwolf_xusb_path = DirewolfXusbPath(dev_name);
++    if (device->direwolf_xusb_path) {
++        char *name = SDL_strdup("Flydigi Direwolf 4");
++        if (name) {
++            SDL_free(device->name);
++            device->name = name;
++        }
++        device->guid.data[15] = 0xD4;
++    }
++#endif
++
+     CloseHandle(hFile);
+     hFile = INVALID_HANDLE_VALUE;
+ 
+@@ -1250,6 +1405,15 @@ static int RAWINPUT_JoystickOpen(SDL_Joystick *joystick, int device_index)
+     ctx->device = RAWINPUT_AcquireDevice(device);
+     device->joystick = joystick;
+ 
++#ifdef SDL_HANDLEX_DIREWOLF4
++    if (device->direwolf_xusb_path) {
++        joystick->nbuttons = 13;
++        joystick->naxes = 6;
++        joystick->nhats = 1;
++        return 0;
++    }
++#endif
++
+     if (device->is_xinput) {
+         /* We'll try to get guide button and trigger axes from XInput */
+ #ifdef SDL_JOYSTICK_RAWINPUT_XINPUT
+@@ -2028,6 +2192,12 @@ static void RAWINPUT_UpdateOtherAPIs(SDL_Joystick *joystick)
+ 
+ static void RAWINPUT_JoystickUpdate(SDL_Joystick *joystick)
+ {
++#ifdef SDL_HANDLEX_DIREWOLF4
++    if (joystick->hwdata->device->direwolf_xusb_path) {
++        DirewolfUpdate(joystick);
++        return;
++    }
++#endif
+     RAWINPUT_UpdateOtherAPIs(joystick);
+ }
+ 
+@@ -2047,6 +2217,12 @@ static void RAWINPUT_JoystickClose(SDL_Joystick *joystick)
+     if (ctx) {
+         SDL_RAWINPUT_Device *device;
+ 
++#ifdef SDL_HANDLEX_DIREWOLF4
++        if (ctx->direwolf_xusb) {
++            CloseHandle(ctx->direwolf_xusb);
++        }
++#endif
++
+ #ifdef SDL_JOYSTICK_RAWINPUT_XINPUT
+         xinput_device_change = SDL_TRUE;
+         if (ctx->xinput_enabled) {
+@@ -2163,7 +2339,12 @@ RAWINPUT_WindowProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
+                 if (device) {
+                     SDL_Joystick *joystick = device->joystick;
+                     if (joystick) {
+-                        RAWINPUT_HandleStatePacket(joystick, raw_input->data.hid.bRawData, raw_input->data.hid.dwSizeHid);
++#ifdef SDL_HANDLEX_DIREWOLF4
++                        if (!joystick->hwdata->device->direwolf_xusb_path)
++#endif
++                        {
++                            RAWINPUT_HandleStatePacket(joystick, raw_input->data.hid.bRawData, raw_input->data.hid.dwSizeHid);
++                        }
+                     }
+                 }
+             }
+diff --git a/src/joystick/windows/SDL_windowsjoystick_c.h b/src/joystick/windows/SDL_windowsjoystick_c.h
+index aeb534e..4b50c7f 100644
+--- a/src/joystick/windows/SDL_windowsjoystick_c.h
++++ b/src/joystick/windows/SDL_windowsjoystick_c.h
+@@ -24,6 +24,7 @@
+ #include "../SDL_sysjoystick.h"
+ #include "../../core/windows/SDL_windows.h"
+ #include "../../core/windows/SDL_directx.h"
++#include "SDL_direwolflink.h"
+ 
+ #define MAX_INPUTS 256 /* each joystick can have up to 256 inputs */
+ 
+@@ -74,6 +75,14 @@ struct joystick_hwdata
+     SDL_JoystickGUID guid;
+ 
+ #ifdef SDL_JOYSTICK_DINPUT
++    /* HandleX: the Direwolf 4's vendor HID is a sibling of its DirectInput pad. */
++    char direwolf_pad_path[MAX_PATH];
++    struct SDL_hid_device_ *direwolf_hid;
++    Uint64 direwolf_next_open;
++    Uint64 direwolf_valid_until;
++    Uint64 direwolf_reopen_at;
++    DirewolfLink direwolf_link;
++    Uint8 direwolf_state[10];
+     LPDIRECTINPUTDEVICE8 InputDevice;
+     DIDEVCAPS Capabilities;
+     SDL_bool buffered;

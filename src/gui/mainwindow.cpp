@@ -1,0 +1,1910 @@
+/* antimicrox Gamepad to KB+M event mapper
+ * Copyright (C) 2015 Travis Nickles <nickles.travis@gmail.com>
+ * Copyright (C) 2020 Jagoda Górska <juliagoda.pl@protonmail>
+ * Copyright (C) 2022 Paweł Kotiuk <kotiuk@zohomail.eu>
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include "mainwindow.h"
+#include "ui_mainwindow.h"
+
+#include "aboutdialog.h"
+#include "advancestickassignmentdialog.h"
+#include "antimicrosettings.h"
+#include "autoprofileinfo.h"
+#include "calibration.h"
+#include "commandlineutility.h"
+#include "common.h"
+#include "hxdesign.h"
+#include "dpadpushbutton.h"
+#include "gamecontrollermappingdialog.h"
+#include "inputdevice.h"
+#include "joyaxiswidget.h"
+#include "joybuttonwidget.h"
+#include "joycontrolstickbuttonpushbutton.h"
+#include "joycontrolstickpushbutton.h"
+#include "joydpadbuttonwidget.h"
+#include "joysensorpushbutton.h"
+#include "joystick.h"
+#include "joystickstatuswindow.h"
+#include "joytabwidget.h"
+#include "hxworkspace.h"
+#include <QScreen>
+#include <QMenuBar>
+#include "mainsettingsdialog.h"
+#include "qkeydisplaydialog.h"
+#include "xml/inputdevicexml.h"
+#include "xml/joybuttonslotxml.h"
+
+#if defined(WITH_X11) || defined(Q_OS_WIN)
+    #include "autoprofileinfo.h"
+    #include "autoprofilewatcher.h"
+#endif
+
+#include <QAction>
+#include <QApplication>
+#include <QCloseEvent>
+#include <QDebug>
+#include <QDesktopServices>
+#include <QFileInfo>
+#include <QHash>
+#include <QHashIterator>
+#include <QHideEvent>
+#include <QLibraryInfo>
+#include <QLocalServer>
+#include <QMapIterator>
+#include <QMessageBox>
+#include <QPointer>
+#include <QRegularExpression>
+#include <QResource>
+#include <QShowEvent>
+#include <QTextStream>
+#include <QTranslator>
+#include <QUrl>
+
+#ifdef CHECK_FOR_UPDATES
+    #include <QJsonDocument>
+    #include <QJsonObject>
+#endif
+
+#include <SDL2/SDL_joystick.h>
+
+#ifdef Q_OS_WIN
+    #include "winextras.h"
+    #include <QSysInfo>
+#endif
+
+#define CHECK_BATTERIES_MSEC 600000
+
+MainWindow::MainWindow(QMap<SDL_JoystickID, InputDevice *> *joysticks, CommandLineUtility *cmdutility,
+                       AntiMicroSettings *settings, bool graphical, QWidget *parent)
+    : QMainWindow(parent)
+    , ui(new Ui::MainWindow)
+    , trayIcon(nullptr)
+    , trayIconMenu(nullptr)
+{
+    ui->setupUi(this);
+
+    setWindowTitle("HandleX");
+    setWindowIcon(QIcon(HX::mark(128)));
+    setStyleSheet("QMainWindow#MainWindow, QWidget#centralWidget {background:#F3F6FB;}"
+                  "QTabWidget#tabWidget::pane{border:0;}"
+                  "FlashButtonWidget:checked{background:#325FE9;color:white;}"
+                  "QPushButton[setActive=true]{background:#DCE7FF;color:#2144AF;}");
+    ui->verticalLayout->setContentsMargins(0,0,0,0);
+    ui->verticalLayout->setSpacing(0);
+    ui->verticalLayout_3->setContentsMargins(0,0,0,0);
+    ui->tabWidget->setTabBarAutoHide(true);
+    ui->label->hide();
+    ui->page1->setStyleSheet(HX::style);
+    auto *welcome=HX::card();
+    auto *center=HX::layout<QVBoxLayout>(welcome,42,12);
+    auto *logo=new QLabel;logo->setPixmap(HX::mark(58));
+    center->addWidget(logo,0,Qt::AlignCenter);
+    center->addWidget(HX::label("HandleX",26,700),0,Qt::AlignCenter);
+    center->addSpacing(8);
+    center->addWidget(HX::label("等待手柄连接",18,600),0,Qt::AlignCenter);
+    center->addWidget(HX::label("唤醒手柄后，将自动加载上次使用的配置。",13,400,HX::muted),0,Qt::AlignCenter);
+    center->addSpacing(12);
+    auto *scan=HX::btn("重新检测手柄","primary");
+    center->addWidget(scan,0,Qt::AlignCenter);
+    connect(scan,&QPushButton::clicked,ui->actionUpdate_Joysticks,&QAction::trigger);
+    connect(ui->actionUpdate_Joysticks,&QAction::enabledChanged,scan,&QPushButton::setEnabled);
+    ui->verticalLayout_2->addWidget(welcome,0,Qt::AlignCenter);
+    auto updateMenu = [this] {
+        auto *t = qobject_cast<JoyTabWidget *>(ui->tabWidget->currentWidget());
+        ui->menuBar->setVisible(!t || !t->workspace || ui->stackedWidget->currentIndex()==0);
+    };
+    connect(ui->tabWidget,&QTabWidget::currentChanged,this,updateMenu);
+    connect(ui->stackedWidget,&QStackedWidget::currentChanged,this,updateMenu);
+    addAction(ui->actionQuit);
+    addAction(ui->actionHide);
+    ui->stackedWidget->setCurrentIndex(0);
+
+    m_translator = nullptr;
+    m_appTranslator = nullptr;
+    m_cmdutility = cmdutility;
+    m_graphical = graphical;
+    m_settings = settings;
+
+    ui->actionStick_Pad_Assign->setVisible(false);
+
+#if defined(WITH_X11)
+    if (QApplication::platformName() == QStringLiteral("xcb"))
+    {
+        this->appWatcher = new AutoProfileWatcher(settings, this);
+        checkAutoProfileWatcherTimer();
+    } else
+    {
+        this->appWatcher = nullptr;
+        qDebug() << "appWatcher instance set to null pointer";
+    }
+#elif defined(Q_OS_WIN)
+    this->appWatcher = new AutoProfileWatcher(settings, this);
+    checkAutoProfileWatcherTimer();
+#else
+    this->appWatcher = 0;
+#endif
+
+    signalDisconnect = false;
+    showTrayIcon = !cmdutility->isTrayHidden() && graphical && !cmdutility->shouldListControllers();
+
+    m_joysticks = joysticks;
+
+    if (showTrayIcon)
+    {
+        trayIconMenu = new QMenu(this);
+        trayIcon = new QSystemTrayIcon(this);
+        trayIcon->setIcon(QIcon(HX::mark(64)));
+        trayIcon->setToolTip("HandleX");
+        trayIcon->setContextMenu(trayIconMenu);
+
+        connect(trayIconMenu, &QMenu::aboutToShow, this, &MainWindow::refreshTrayIconMenu);
+        connect(trayIcon, &QSystemTrayIcon::activated, this, &MainWindow::trayIconClickAction);
+    }
+
+    // Look at flags and call setEnabled as desired; defaults to true.
+    // Enabled status is used to specify whether errors in profile loading and
+    // saving should be display in a window or written to stderr.
+    if (graphical)
+    {
+        if (cmdutility->isHiddenRequested() && cmdutility->isTrayHidden())
+        {
+            setEnabled(false);
+        }
+    } else
+    {
+        setEnabled(false);
+    }
+
+    const auto area=QGuiApplication::primaryScreen()->availableGeometry();
+    const QSize fit=area.size()-QSize(20,52);
+    setMinimumSize(QSize(906,605).boundedTo(fit));
+    resize(settings->value("HandleXSize",QSize(1110,748)).toSize().boundedTo(fit));
+    QPoint origin=settings->value("HandleXPosition",area.center()-rect().center()).toPoint();
+    if (!QGuiApplication::screenAt(origin+QPoint(60,20))) origin=area.center()-rect().center();
+    move(origin);
+
+    if (graphical)
+    {
+        aboutDialog = new AboutDialog(this);
+    } else
+    {
+        aboutDialog = nullptr;
+    }
+
+    QMenu *menuPointer = ui->menuQuit;
+    connect(ui->menuQuit, &QMenu::aboutToShow, this, [this, menuPointer] { mainMenuChange(menuPointer); });
+
+    QMenu *menuPointerOptions = ui->menuOptions;
+    connect(ui->menuOptions, &QMenu::aboutToShow, this, [this, menuPointerOptions] { mainMenuChange(menuPointerOptions); });
+
+    connect(ui->actionKeyValue, &QAction::triggered, this, &MainWindow::openKeyCheckerDialog);
+    connect(ui->actionAbout_Qt, &QAction::triggered, qApp, &QApplication::aboutQt);
+    connect(ui->actionProperties, &QAction::triggered, this, &MainWindow::openJoystickStatusWindow);
+    connect(ui->actionGitHubPage, &QAction::triggered, this, &MainWindow::openGitHubPage);
+    connect(ui->actionIssues, &QAction::triggered, this, &MainWindow::openIssuesPage);
+    connect(ui->actionOptions, &QAction::triggered, this, &MainWindow::openMainSettingsDialog);
+    connect(ui->actionWiki, &QAction::triggered, this, &MainWindow::openWikiPage);
+    connect(ui->actionCalibration, &QAction::triggered, this, &MainWindow::openCalibration);
+
+#if defined(WITH_X11)
+    if (QApplication::platformName() == QStringLiteral("xcb"))
+    {
+        connect(appWatcher, &AutoProfileWatcher::foundApplicableProfile, this, &MainWindow::autoprofileLoad);
+    }
+#elif defined(Q_OS_WIN)
+    connect(appWatcher, &AutoProfileWatcher::foundApplicableProfile, this, &MainWindow::autoprofileLoad);
+#endif
+
+#ifdef Q_OS_WIN
+    if (graphical)
+    {
+        if (!WinExtras::IsRunningAsAdmin())
+        {
+            QIcon uacIcon = QApplication::style()->standardIcon(QStyle::SP_VistaShield);
+            ui->uacPushButton->setIcon(uacIcon);
+            connect(ui->uacPushButton, SIGNAL(clicked()), this, SLOT(restartAsElevated()));
+        } else
+        {
+            ui->uacPushButton->setVisible(false);
+        }
+    }
+
+#else
+    ui->uacPushButton->setVisible(false);
+#endif
+    ui->updateButton->setVisible(false);
+    if (!ui->uacPushButton->isHidden())
+        ui->menuOptions->addAction(tr("Run as Administrator"),ui->uacPushButton,&QPushButton::click);
+    ui->uacPushButton->hide();
+#ifdef CHECK_FOR_UPDATES
+    connect(&m_network_manager, &QNetworkAccessManager::finished, this, &MainWindow::networkManagerFinished);
+    QNetworkRequest request(QUrl("https://api.github.com/repos/antimicrox/antimicrox/releases/latest"));
+    m_network_manager.get(request);
+#endif
+
+    bool notify_low = m_settings->value("Notifications/notify_about_low_battery", true).toBool();
+    bool notify_empty = m_settings->value("Notifications/notify_about_empty_battery", true).toBool();
+
+    if (notify_low || notify_empty)
+    {
+        QTimer *timer = new QTimer(this);
+        connect(timer, &QTimer::timeout, [this]() { this->checkEachTenMinutesBattery(m_joysticks); });
+        timer->start(CHECK_BATTERIES_MSEC);
+    }
+}
+
+MainWindow::~MainWindow()
+{
+    qDebug() << "removing main window";
+
+    if(trayIcon){trayIcon->hide();trayIcon->setContextMenu(nullptr);}
+
+    delete ui;
+}
+
+void MainWindow::alterConfigFromSettings()
+{
+    if (m_cmdutility->shouldListControllers())
+    {
+        m_graphical = false;
+    } else if (m_cmdutility->hasProfile())
+    {
+        if (m_cmdutility->hasControllerNumber())
+        {
+            loadConfigFile(m_cmdutility->getProfileLocation(), m_cmdutility->getControllerNumber());
+        } else if (m_cmdutility->hasControllerID())
+        {
+            loadConfigFile(m_cmdutility->getProfileLocation(), m_cmdutility->hasControllerID());
+        } else
+        {
+            loadConfigFile(m_cmdutility->getProfileLocation());
+        }
+    }
+
+    const QList<ControllerOptionsInfo> tempList = m_cmdutility->getControllerOptionsList();
+    // unsigned int optionListSize = tempList->size();
+
+    QListIterator<ControllerOptionsInfo> optionIter(tempList);
+    while (optionIter.hasNext())
+    {
+        ControllerOptionsInfo temp = optionIter.next();
+        if (temp.hasProfile())
+        {
+            if (temp.hasControllerNumber())
+            {
+                loadConfigFile(temp.getProfileLocation(), temp.getControllerNumber());
+            } else if (temp.hasControllerID())
+            {
+                loadConfigFile(temp.getProfileLocation(), temp.hasControllerID());
+            } else
+            {
+                loadConfigFile(temp.getProfileLocation());
+            }
+        } else if (temp.isUnloadRequested())
+        {
+            if (temp.hasControllerNumber())
+            {
+                unloadCurrentConfig(temp.getControllerNumber());
+            } else if (temp.hasControllerID())
+            {
+                unloadCurrentConfig(temp.hasControllerID());
+            } else
+            {
+                unloadCurrentConfig(0);
+            }
+        }
+
+        if (temp.getStartSetNumber() > 0)
+        {
+            if (temp.hasControllerNumber())
+            {
+                changeStartSetNumber(temp.getJoyStartSetNumber(), temp.getControllerNumber());
+            } else if (temp.hasControllerID())
+            {
+                changeStartSetNumber(temp.getJoyStartSetNumber(), temp.getControllerID());
+            } else
+            {
+                changeStartSetNumber(temp.getJoyStartSetNumber());
+            }
+        }
+    }
+}
+
+void MainWindow::fillButtons() { fillButtonsMap(m_joysticks); }
+
+void MainWindow::makeJoystickTabs()
+{
+    ui->stackedWidget->setCurrentIndex(0);
+    removeJoyTabs();
+
+    // Make temporary QMap with devices inserted using the device index as the
+    // key rather than joystick ID.
+    QMap<SDL_JoystickID, InputDevice *> temp;
+    QMapIterator<SDL_JoystickID, InputDevice *> iterTemp(*m_joysticks);
+
+    while (iterTemp.hasNext())
+    {
+        iterTemp.next();
+
+        InputDevice *joystick = iterTemp.value();
+        temp.insert(joystick->getJoyNumber(), joystick);
+    }
+
+    QMapIterator<SDL_JoystickID, InputDevice *> iter(temp);
+
+    while (iter.hasNext())
+    {
+        iter.next();
+
+        InputDevice *joystick = iter.value();
+        JoyTabWidget *tabwidget = new JoyTabWidget(joystick, m_settings, this);
+        QString joytabName = joystick->getSDLName();
+        joytabName.append(" ").append(tr("(%1)").arg(joystick->getName()));
+        ui->tabWidget->addTab(tabwidget, joytabName);
+    }
+
+    if (m_joysticks != nullptr)
+    {
+        ui->tabWidget->setCurrentIndex(0);
+        ui->stackedWidget->setCurrentIndex(1);
+    }
+}
+
+void MainWindow::fillButtonsID(InputDevice *joystick)
+{
+    int joyindex = joystick->getJoyNumber();
+    JoyTabWidget *tabwidget = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(joyindex)); // static_cast
+    tabwidget->refreshButtons();
+}
+
+void MainWindow::fillButtonsMap(QMap<SDL_JoystickID, InputDevice *> *joysticks)
+{
+    ui->stackedWidget->setCurrentIndex(0);
+    removeJoyTabs();
+
+    // Make temporary QMap with devices inserted using the device index as the
+    // key rather than joystick ID.
+    QMap<SDL_JoystickID, InputDevice *> temp;
+    QMapIterator<SDL_JoystickID, InputDevice *> iterTemp(*joysticks);
+
+    while (iterTemp.hasNext())
+    {
+        iterTemp.next();
+
+        InputDevice *joystick = iterTemp.value();
+        temp.insert(joystick->getJoyNumber(), joystick);
+    }
+
+    QMapIterator<SDL_JoystickID, InputDevice *> iter(temp);
+
+    while (iter.hasNext())
+    {
+        iter.next();
+
+        InputDevice *joystick = iter.value();
+
+        JoyTabWidget *tabwidget = new JoyTabWidget(joystick, m_settings, this);
+        QString joytabName = joystick->getSDLName();
+        joytabName.append(" ").append(tr("(%1)").arg(joystick->getName()));
+        ui->tabWidget->addTab(tabwidget, joytabName);
+        tabwidget->refreshButtons();
+
+        connect(tabwidget, &JoyTabWidget::namesDisplayChanged, this,
+                [this, tabwidget](bool displayNames) { propogateNameDisplayStatus(tabwidget, displayNames); });
+
+        connect(tabwidget, &JoyTabWidget::mappingUpdated, this, &MainWindow::propogateMappingUpdate);
+
+        if (showTrayIcon)
+        {
+            connect(tabwidget, &JoyTabWidget::joystickConfigChanged, this, &MainWindow::populateTrayIcon);
+        }
+    }
+
+    if (joysticks->size() > 0)
+    {
+        loadAppConfig();
+
+        ui->tabWidget->setCurrentIndex(0);
+        ui->stackedWidget->setCurrentIndex(1);
+    }
+
+    if (showTrayIcon)
+    {
+        populateTrayIcon();
+        trayIcon->show();
+    }
+
+    ui->actionUpdate_Joysticks->setEnabled(true);
+    updateTraySummary();
+    ui->actionHide->setEnabled(true);
+    ui->actionQuit->setEnabled(true);
+}
+
+// Intermediate slot to be used in Form Designer
+void MainWindow::startJoystickRefresh()
+{
+    if(!ui->actionUpdate_Joysticks->isEnabled())return;
+    for(int i=0;i<ui->tabWidget->count();++i){
+        auto *tab=qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(i));
+        if(!tab)continue;
+        if(tab->getJoystick()->isDeviceEdited() || (tab->workspace&&tab->workspace->editingLayout())
+           || qobject_cast<QDialog *>(QApplication::activeModalWidget())){
+            revealWorkspace();
+            QMessageBox::information(this,"重新检测手柄","请先保存或撤销修改，结束编辑后再重新检测。");
+            return;
+        }
+    }
+    for(int i=0;i<ui->tabWidget->count();++i)
+        if(auto *tab=qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(i)))tab->saveDeviceSettings();
+    ui->stackedWidget->setCurrentIndex(0);
+    ui->actionUpdate_Joysticks->setEnabled(false);
+    ui->actionHide->setEnabled(false);
+    ui->actionQuit->setEnabled(false);
+    removeJoyTabs();
+    populateTrayIcon();
+    emit joystickRefreshRequested();
+}
+
+void MainWindow::populateTrayIcon()
+{
+    if(!trayIconMenu||!trayIcon)return;
+    disconnect(trayIconMenu, &QMenu::aboutToShow, this, &MainWindow::singleTrayProfileMenuShow);
+
+    // QMenu::clear removes actions but leaves the owned submenus alive.
+    const auto menus=trayIconMenu->findChildren<QMenu *>(Qt::FindDirectChildrenOnly);
+    trayIconMenu->clear();
+    for(auto *m:menus)m->deleteLater();
+    profileActions.clear();
+
+    closeAction = new QAction(tr("&Quit"), trayIconMenu);
+    closeAction->setIcon(HX::icon(HX::Power));
+
+    connect(closeAction, &QAction::triggered, this, &MainWindow::quitProgram, Qt::DirectConnection);
+
+    hideAction = new QAction(tr("&Hide"), trayIconMenu);
+    hideAction->setIcon(HX::icon(HX::Hide));
+
+    connect(hideAction, &QAction::triggered, this, &MainWindow::hideWindow);
+
+    restoreAction = new QAction(tr("&Restore"), trayIconMenu);
+    restoreAction->setIcon(HX::icon(HX::PadMark));
+
+    connect(restoreAction, &QAction::triggered, this, &MainWindow::revealWorkspace);
+
+    updateJoy = new QAction("重新检测手柄", trayIconMenu);
+    updateJoy->setIcon(HX::icon(HX::Reset));
+
+    connect(updateJoy, &QAction::triggered, this, &MainWindow::startJoystickRefresh);
+
+    const int joystickCount = ui->tabWidget->count();
+    if(joystickCount==0){
+        trayIconMenu->addAction("等待手柄连接")->setEnabled(false);
+        trayIconMenu->addSeparator();
+    }
+    if (joystickCount > 0)
+    {
+        bool useSingleList = m_settings->value("TrayProfileList", false).toBool();
+
+        qDebug() << "TrayProfileList: " << useSingleList;
+
+        if (!useSingleList && (joystickCount == 1))
+            useSingleList = true;
+
+        // The input thread may already have removed an SDL device. Build
+        // actions from the UI tabs that actually own their profile selectors.
+        for(int i=0;i<joystickCount;++i)
+        {
+            auto *widget=qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(i));
+            if(!widget)continue;
+            InputDevice *current=widget->getJoystick();
+            QString joytabName = current->getSDLName();
+            joytabName.append(" ").append(tr("(%1)").arg(current->getName()));
+
+            qDebug() << i << " Controller SDL name: " << joytabName;
+            QMenu *joysticksubMenu = nullptr;
+
+            if (!useSingleList)
+                joysticksubMenu = trayIconMenu->addMenu(joytabName);
+
+            {
+                QHash<int, QString> *configs = widget->recentConfigs();
+                auto indexes=configs->keys();
+                std::sort(indexes.begin(),indexes.end());
+                QList<QAction *> tempProfileList;
+
+                for(int index:indexes)
+                {
+                    auto configIter=configs->constFind(index);
+                    QAction *newaction = nullptr;
+
+                    if (joysticksubMenu != nullptr)
+                    {
+                        newaction = new QAction(configIter.value(), joysticksubMenu);
+                    } else
+                    {
+                        newaction = new QAction(configIter.value(), trayIconMenu);
+                    }
+
+                    newaction->setCheckable(true);
+                    newaction->setChecked(configIter.key()==widget->getCurrentConfigIndex());
+
+                    QHash<QString, QVariant> tempmap;
+                    qDebug() << "insert " << QString::number(i) << ": " << configIter.key();
+                    tempmap.insert(QString::number(i), QVariant(configIter.key()));
+                    QVariant tempvar(tempmap);
+                    newaction->setData(tempvar);
+
+                    connect(newaction, &QAction::triggered, this,
+                            [this, newaction](bool checked) { profileTrayActionTriggered(newaction, checked); });
+
+                    if (useSingleList)
+                    {
+                        qDebug() << "useSingleList";
+                        tempProfileList.append(newaction);
+                    } else
+                    {
+                        qDebug() << "doesn't useSingleList";
+                        joysticksubMenu->addAction(newaction);
+                    }
+                }
+
+                delete configs;
+                configs = nullptr;
+
+                QAction *newaction = nullptr;
+
+                if (joysticksubMenu != nullptr)
+                {
+                    qDebug() << "joysticksubmenu exists";
+                    newaction = new QAction(tr("Open File"), joysticksubMenu);
+                } else
+                {
+                    qDebug() << "created action open file for tray";
+                    newaction = new QAction(tr("Open File"), trayIconMenu);
+                }
+
+                newaction->setIcon(HX::icon(HX::Folder));
+
+                connect(newaction, &QAction::triggered, widget, &JoyTabWidget::openConfigFileDialog);
+
+                if (useSingleList)
+                {
+                    qDebug() << "usesinglelist";
+                    QAction *titleAction = new QAction(joytabName, trayIconMenu);
+                    titleAction->setEnabled(false);
+
+                    QFont actionFont = titleAction->font();
+                    actionFont.setBold(true);
+                    titleAction->setFont(actionFont);
+
+                    trayIconMenu->addAction(titleAction);
+                    trayIconMenu->addActions(tempProfileList);
+                    trayIconMenu->addAction(newaction);
+
+                    profileActions.insert(i, tempProfileList);
+                    qDebug() << "inserted profile action " << i << ": " << tempProfileList;
+
+                    if (i+1<joystickCount)
+                    {
+                        trayIconMenu->addSeparator();
+                    }
+                } else
+                {
+                    joysticksubMenu->addAction(newaction);
+                    connect(joysticksubMenu, &QMenu::aboutToShow, this,
+                            [this, joysticksubMenu] { joystickTrayShow(joysticksubMenu); });
+                }
+
+            }
+        }
+
+        if (useSingleList)
+        {
+            connect(trayIconMenu, &QMenu::aboutToShow, this, &MainWindow::singleTrayProfileMenuShow);
+        }
+
+        trayIconMenu->addSeparator();
+    }
+
+    for (int i=0;i<ui->tabWidget->count();++i) {
+        auto *tab=qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(i));
+        if (!tab || !tab->workspace) continue;
+        auto *panel=tab->workspace;
+        auto *line=trayIconMenu->addAction(panel->statusSummary());line->setEnabled(false);
+        auto *gate=trayIconMenu->addAction("暂停映射");
+        const auto suffix=joystickCount>1?"  ·  "+tab->getJoystick()->getSDLName():QString();
+        panel->statusChanged=[this,w=QPointer<HandleXWorkspace>(panel),label=QPointer<QAction>(line),
+                              button=QPointer<QAction>(gate),suffix]{
+            if(!w||!label||!button)return;
+            label->setText(w->statusSummary());
+            button->setText((w->isPaused()?"恢复映射":"暂停映射")+suffix);
+            button->setIcon(HX::icon(w->isPaused()?HX::Play:HX::Pause));
+            updateTraySummary();
+        };
+        panel->statusChanged();
+        connect(gate,&QAction::triggered,panel,[panel]{panel->setPaused(!panel->isPaused());});
+    }
+    trayIconMenu->addAction(hideAction);
+    trayIconMenu->addAction(restoreAction);
+    trayIconMenu->addAction(updateJoy);
+    trayIconMenu->addAction(closeAction);
+    updateTraySummary();
+
+
+    qDebug() << "end of MainWindow::populateTrayIcon function";
+}
+
+void MainWindow::quitProgram()
+{
+    bool discard = true;
+#ifdef WITH_X11
+    AutoProfileWatcher::getAutoProfileWatcherInstance()->disconnectWindowTimer();
+#endif
+
+    for (int i = 0; (i < ui->tabWidget->count()) && discard; i++)
+    {
+        JoyTabWidget *tab = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(i));
+        discard = tab->discardUnsavedProfileChanges();
+    }
+
+    if (discard)
+        qApp->quit();
+}
+
+void MainWindow::updateTraySummary()
+{
+    if(!trayIcon)return;
+    auto *tab=qobject_cast<JoyTabWidget *>(ui->tabWidget->currentWidget());
+    const QString tip=tab&&tab->workspace?tab->workspace->statusSummary():
+        tab?tab->getCurrentConfigName():ui->actionUpdate_Joysticks->isEnabled()?"等待手柄连接":"正在重新检测";
+    trayIcon->setToolTip("HandleX  ·  "+tip);
+}
+
+void MainWindow::refreshTrayIconMenu()
+{
+    const bool visible=isVisible()&&!isMinimized();
+    hideAction->setEnabled(visible);
+    restoreAction->setEnabled(!visible||!isActiveWindow());
+    updateJoy->setEnabled(ui->actionUpdate_Joysticks->isEnabled());
+    updateTraySummary();
+}
+
+void MainWindow::revealWorkspace()
+{
+    if(isMinimized())showNormal();else show();
+    raise();activateWindow();
+    if(auto *dialog=qobject_cast<QDialog *>(QApplication::activeModalWidget())){
+        dialog->raise();dialog->activateWindow();
+    }
+}
+
+void MainWindow::trayIconClickAction(QSystemTrayIcon::ActivationReason reason)
+{
+    if(reason!=QSystemTrayIcon::Trigger)return;
+    if(isHidden()||isMinimized()||!isActiveWindow())revealWorkspace();
+    else hideWindow();
+}
+
+void MainWindow::mainMenuChange(QMenu *tempMenu)
+{
+    if (tempMenu == ui->menuQuit)
+    {
+        if (showTrayIcon)
+        {
+            ui->actionHide->setEnabled(true);
+        } else
+        {
+            ui->actionHide->setEnabled(false);
+        }
+    }
+}
+
+void MainWindow::saveAppConfig()
+{
+    if (ui->tabWidget->count() > 0)
+    {
+        qInfo() << "Started saving app config";
+        JoyTabWidget *temptabwidget = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(0)); // static_cast
+        m_settings->setValue("DisplayNames", temptabwidget->isDisplayingNames() ? "1" : "0");
+
+        m_settings->beginGroup("Controllers");
+        QStringList tempIdentifierHolder = QStringList();
+
+        for (int i = 0; i < ui->tabWidget->count(); i++)
+        {
+            bool prepareSave = true;
+
+            JoyTabWidget *tabwidget = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(i)); // static_cast
+            InputDevice *device = tabwidget->getJoystick();
+
+            // Do not allow multi-controller adapters to overwrite each
+            // others recent config file list. Use first controller
+            // detected to save recent config list. Flag controller string
+            // afterwards.
+            if (!device->getStringIdentifier().isEmpty())
+            {
+                if (tempIdentifierHolder.contains(device->getStringIdentifier()))
+                {
+                    prepareSave = false;
+                } else
+                {
+                    tempIdentifierHolder.append(device->getStringIdentifier());
+                }
+            }
+
+            if (prepareSave)
+            {
+                tabwidget->saveSettings();
+            }
+        }
+
+        m_settings->endGroup();
+        qDebug() << "App config saved";
+    }
+
+    m_settings->setValue("HandleXSize", size());
+    m_settings->setValue("HandleXPosition", pos());
+}
+
+void MainWindow::loadAppConfig(bool forceRefresh)
+{
+    for (int i = 0; i < ui->tabWidget->count(); i++)
+    {
+        JoyTabWidget *tabwidget = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(i)); // static_cast
+        tabwidget->loadSettings(forceRefresh);
+    }
+}
+
+void MainWindow::disableFlashActions()
+{
+    for (int i = 0; i < ui->tabWidget->count(); i++)
+    {
+        QList<JoyButtonWidget *> list = ui->tabWidget->widget(i)->findChildren<JoyButtonWidget *>();
+        QListIterator<JoyButtonWidget *> iter(list);
+        while (iter.hasNext())
+        {
+            JoyButtonWidget *buttonWidget = iter.next();
+            buttonWidget->disableFlashes();
+        }
+
+        QList<JoyAxisWidget *> list2 = ui->tabWidget->widget(i)->findChildren<JoyAxisWidget *>();
+        QListIterator<JoyAxisWidget *> iter2(list2);
+        while (iter2.hasNext())
+        {
+            JoyAxisWidget *axisWidget = iter2.next();
+            axisWidget->disableFlashes();
+        }
+
+        QList<JoyControlStickPushButton *> list3 = ui->tabWidget->widget(i)->findChildren<JoyControlStickPushButton *>();
+        QListIterator<JoyControlStickPushButton *> iter3(list3);
+        while (iter3.hasNext())
+        {
+            JoyControlStickPushButton *stickWidget = iter3.next();
+            stickWidget->disableFlashes();
+        }
+
+        // JoyDPadButtonWidget inherits JoyButtonWidget and is covered above.
+        QList<JoyControlStickButtonPushButton *> list6 =
+            ui->tabWidget->widget(i)->findChildren<JoyControlStickButtonPushButton *>();
+        QListIterator<JoyControlStickButtonPushButton *> iter6(list6);
+        while (iter6.hasNext())
+        {
+            JoyControlStickButtonPushButton *stickButtonWidget = iter6.next();
+            stickButtonWidget->disableFlashes();
+        }
+
+        QList<DPadPushButton *> list7 = ui->tabWidget->widget(i)->findChildren<DPadPushButton *>();
+        QListIterator<DPadPushButton *> iter7(list7);
+        while (iter7.hasNext())
+        {
+            DPadPushButton *dpadWidget = iter7.next();
+            dpadWidget->disableFlashes();
+        }
+
+        JoyTabWidget *tabWidget = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(i)); // static_cast
+        ui->tabWidget->disableFlashes(tabWidget->getJoystick());
+    }
+}
+
+void MainWindow::enableFlashActions()
+{
+    for (int i = 0; i < ui->tabWidget->count(); i++)
+    {
+        QList<JoyButtonWidget *> list = ui->tabWidget->widget(i)->findChildren<JoyButtonWidget *>();
+        QListIterator<JoyButtonWidget *> iter(list);
+        while (iter.hasNext())
+        {
+            JoyButtonWidget *buttonWidget = iter.next();
+            buttonWidget->enableFlashes();
+            buttonWidget->tryFlash();
+        }
+
+        QList<JoyAxisWidget *> list2 = ui->tabWidget->widget(i)->findChildren<JoyAxisWidget *>();
+        QListIterator<JoyAxisWidget *> iter2(list2);
+        while (iter2.hasNext())
+        {
+            JoyAxisWidget *axisWidget = iter2.next();
+            axisWidget->enableFlashes();
+            axisWidget->tryFlash();
+        }
+
+        QList<JoyControlStickPushButton *> list3 = ui->tabWidget->widget(i)->findChildren<JoyControlStickPushButton *>();
+        QListIterator<JoyControlStickPushButton *> iter3(list3);
+        while (iter3.hasNext())
+        {
+            JoyControlStickPushButton *stickWidget = iter3.next();
+            stickWidget->enableFlashes();
+            stickWidget->tryFlash();
+        }
+
+        QList<JoySensorPushButton *> sensors = ui->tabWidget->widget(i)->findChildren<JoySensorPushButton *>();
+        for (const auto &sensorWidget : sensors)
+        {
+            sensorWidget->enableFlashes();
+            sensorWidget->tryFlash();
+        }
+
+        // JoyDPadButtonWidget inherits JoyButtonWidget and is covered above.
+        QList<JoyControlStickButtonPushButton *> list6 =
+            ui->tabWidget->widget(i)->findChildren<JoyControlStickButtonPushButton *>();
+        QListIterator<JoyControlStickButtonPushButton *> iter6(list6);
+        while (iter6.hasNext())
+        {
+            JoyControlStickButtonPushButton *stickButtonWidget = iter6.next();
+            stickButtonWidget->enableFlashes();
+            stickButtonWidget->tryFlash();
+        }
+
+        QList<DPadPushButton *> list7 = ui->tabWidget->widget(i)->findChildren<DPadPushButton *>();
+        QListIterator<DPadPushButton *> iter7(list7);
+        while (iter7.hasNext())
+        {
+            DPadPushButton *dpadWidget = iter7.next();
+            dpadWidget->enableFlashes();
+            dpadWidget->tryFlash();
+        }
+
+        JoyTabWidget *tabWidget = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(i)); // static_cast
+        ui->tabWidget->enableFlashes(tabWidget->getJoystick());
+    }
+}
+
+// Intermediate slot used in Design mode
+void MainWindow::hideWindow()
+{
+    disableFlashActions();
+    signalDisconnect = true;
+    hide();
+}
+
+void MainWindow::joystickTrayShow(QMenu *tempmenu)
+{
+    QList<QAction *> menuactions = tempmenu->actions();
+    QListIterator<QAction *> listiter(menuactions);
+    while (listiter.hasNext())
+    {
+        QAction *action = listiter.next();
+        action->setChecked(false);
+
+        QHash<QString, QVariant> tempmap = action->data().toHash();
+        QHashIterator<QString, QVariant> iter(tempmap);
+        while (iter.hasNext())
+        {
+            iter.next();
+            int joyindex = iter.key().toInt();
+            int configindex = iter.value().toInt();
+            JoyTabWidget *widget = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(joyindex)); // static_cast
+
+            if (configindex == widget->getCurrentConfigIndex())
+            {
+                action->setChecked(true);
+
+                if (widget->getJoystick()->isDeviceEdited())
+                {
+                    action->setIcon(PadderCommon::loadIcon("document-save-as", ":/images/actions/document_save_as.png"));
+
+                } else if (!action->icon().isNull())
+                {
+                    action->setIcon(QIcon());
+                }
+            } else if (!action->icon().isNull())
+            {
+                action->setIcon(QIcon());
+            }
+
+            if (action->text() != widget->getConfigName(configindex))
+            {
+                action->setText(widget->getConfigName(configindex));
+            }
+        }
+    }
+}
+
+void MainWindow::showEvent(QShowEvent *event)
+{ // Check if hideEvent has been processed
+    if (signalDisconnect && isVisible())
+    {
+        // Restore flashing buttons
+        enableFlashActions();
+        signalDisconnect = false;
+
+        // Only needed if hidden with the system tray enabled
+        if (showTrayIcon)
+        {
+            if (isMinimized())
+            {
+                if (isMaximized())
+                {
+                    showMaximized();
+                } else
+                {
+                    showNormal();
+                }
+
+                activateWindow();
+                raise();
+            }
+        }
+    }
+
+    QMainWindow::showEvent(event);
+}
+
+void MainWindow::changeEvent(QEvent *event)
+{
+    if (event->type() == QEvent::WindowStateChange)
+    {
+        QWindowStateChangeEvent *e = static_cast<QWindowStateChangeEvent *>(event);
+        if (e->oldState() != Qt::WindowMinimized && isMinimized())
+        {
+            bool minimizeToTaskbar = m_settings->value("MinimizeToTaskbar", false).toBool();
+            if (QSystemTrayIcon::isSystemTrayAvailable() && showTrayIcon && !minimizeToTaskbar)
+            {
+                this->hideWindow();
+            } else
+            {
+                disableFlashActions();
+                signalDisconnect = true;
+            }
+        }
+    } else if (event->type() == QEvent::LanguageChange)
+    {
+        retranslateUi();
+    }
+
+    QMainWindow::changeEvent(event);
+}
+
+void MainWindow::openAboutDialog() { aboutDialog->show(); }
+
+void MainWindow::loadConfigFile(QString fileLocation, int joystickIndex)
+{
+    if ((joystickIndex > 0) && m_joysticks->contains(joystickIndex - 1))
+    {
+        JoyTabWidget *widget = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(joystickIndex - 1)); // static_cast
+        if (widget != nullptr)
+        {
+            widget->loadConfigFile(fileLocation);
+        }
+    } else if (joystickIndex <= 0)
+    {
+        for (int i = 0; i < ui->tabWidget->count(); i++)
+        {
+            JoyTabWidget *widget = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(i)); // static_cast
+            if (widget != nullptr)
+            {
+                widget->loadConfigFile(fileLocation);
+            }
+        }
+    }
+}
+
+void MainWindow::loadConfigFile(QString fileLocation, QString controllerID)
+{
+    if (!controllerID.isEmpty())
+    {
+        QListIterator<JoyTabWidget *> iter(ui->tabWidget->findChildren<JoyTabWidget *>());
+        while (iter.hasNext())
+        {
+            JoyTabWidget *tab = iter.next();
+            if (tab != nullptr)
+            {
+                InputDevice *tempdevice = tab->getJoystick();
+                if (controllerID == tempdevice->getStringIdentifier())
+                {
+                    tab->loadConfigFile(fileLocation);
+                }
+            }
+        }
+    }
+}
+
+void MainWindow::removeJoyTabs()
+{
+    int oldtabcount = ui->tabWidget->count();
+
+    for (int i = oldtabcount - 1; i >= 0; i--)
+    {
+        QWidget *tab = ui->tabWidget->widget(i);
+        delete tab;
+        tab = nullptr;
+    }
+
+    ui->tabWidget->clear();
+}
+
+void MainWindow::handleInstanceDisconnect()
+{
+    m_settings->sync();
+    loadAppConfig(true);
+}
+
+void MainWindow::openJoystickStatusWindow()
+{
+    int index = ui->tabWidget->currentIndex();
+    if (index >= 0)
+    {
+        JoyTabWidget *joyTab = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(index)); // static_cast
+        InputDevice *joystick = joyTab->getJoystick();
+        if (joystick != nullptr)
+        {
+            for(auto *existing:joyTab->findChildren<JoystickStatusWindow *>()){
+                if(existing->getJoystick()==joystick&&existing->isVisible()){
+                    existing->raise();existing->activateWindow();return;
+                }
+            }
+            JoystickStatusWindow *dialog = new JoystickStatusWindow(joystick, joyTab);
+            dialog->show();
+        }
+    }
+}
+
+void MainWindow::openKeyCheckerDialog()
+{
+    QKeyDisplayDialog *dialog = new QKeyDisplayDialog(this);
+    dialog->show();
+}
+
+void MainWindow::openGitHubPage() { QDesktopServices::openUrl(QUrl(PadderCommon::githubProjectPage)); }
+
+void MainWindow::openIssuesPage() { QDesktopServices::openUrl(QUrl(PadderCommon::githubIssuesPage)); }
+
+void MainWindow::openWikiPage() { QDesktopServices::openUrl(QUrl(PadderCommon::wikiPage)); }
+
+void MainWindow::openCalibration()
+{
+    if (m_joysticks->isEmpty())
+    {
+        QMessageBox::information(this, tr("Calibration couldn't be opened"),
+                                 tr("You must connect at least one controller to open the window"));
+
+    } else
+    {
+        int index = ui->tabWidget->currentIndex();
+        if (index >= 0)
+        {
+            JoyTabWidget *joyTab = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(index)); // static_cast
+            InputDevice *device = joyTab->getJoystick();
+
+            if (device != nullptr)
+            {
+                QPointer<Calibration> calibration = new Calibration(device);
+                calibration.data()->show();
+
+                if (calibration.isNull())
+                    calibration.clear();
+            }
+        }
+    }
+}
+
+void MainWindow::unloadCurrentConfig(int joystickIndex)
+{
+    if ((joystickIndex > 0) && m_joysticks->contains(joystickIndex - 1))
+    {
+        JoyTabWidget *widget = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(joystickIndex - 1)); // static_cast
+        if (widget != nullptr)
+        {
+            widget->unloadConfig();
+        }
+    } else if (joystickIndex <= 0)
+    {
+        for (int i = 0; i < ui->tabWidget->count(); i++)
+        {
+            JoyTabWidget *widget = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(i)); // static_cast
+            if (widget != nullptr)
+            {
+                widget->unloadConfig();
+            }
+        }
+    }
+}
+
+void MainWindow::unloadCurrentConfig(QString controllerID)
+{
+    if (!controllerID.isEmpty())
+    {
+        QListIterator<JoyTabWidget *> iter(ui->tabWidget->findChildren<JoyTabWidget *>());
+        while (iter.hasNext())
+        {
+            JoyTabWidget *tab = iter.next();
+            if (tab != nullptr)
+            {
+                InputDevice *tempdevice = tab->getJoystick();
+                if (controllerID == tempdevice->getStringIdentifier())
+                {
+                    tab->unloadConfig();
+                }
+            }
+        }
+    }
+}
+
+void MainWindow::propogateNameDisplayStatus(JoyTabWidget *tabwidget, bool displayNames)
+{
+    for (int i = 0; i < ui->tabWidget->count(); i++)
+    {
+        JoyTabWidget *tab = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(i)); // static_cast
+        if ((tab != nullptr) && (tab != tabwidget))
+        {
+            if (tab->isDisplayingNames() != displayNames)
+            {
+                tab->changeNameDisplay(displayNames);
+            }
+        }
+    }
+}
+
+void MainWindow::changeStartSetNumber(int startSetNumber, QString controllerID)
+{
+    if (!controllerID.isEmpty())
+    {
+        QListIterator<JoyTabWidget *> iter(ui->tabWidget->findChildren<JoyTabWidget *>());
+        while (iter.hasNext())
+        {
+            JoyTabWidget *tab = iter.next();
+            if (tab != nullptr)
+            {
+                InputDevice *tempdevice = tab->getJoystick();
+                if (controllerID == tempdevice->getStringIdentifier())
+                {
+                    tab->changeCurrentSet(startSetNumber);
+                }
+            }
+        }
+    }
+}
+
+void MainWindow::changeStartSetNumber(int startSetNumber, int joystickIndex)
+{
+    if ((joystickIndex > 0) && m_joysticks->contains(joystickIndex - 1))
+    {
+        JoyTabWidget *widget = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(joystickIndex - 1)); // static_cast
+        if (widget != nullptr)
+        {
+            widget->changeCurrentSet(startSetNumber);
+        }
+    } else if (joystickIndex <= 0)
+    {
+        for (int i = 0; i < ui->tabWidget->count(); i++)
+        {
+            JoyTabWidget *widget = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(i)); // static_cast
+            if (widget != nullptr)
+            {
+                widget->changeCurrentSet(startSetNumber);
+            }
+        }
+    }
+}
+
+/**
+ * @brief Build list of current input devices and pass it to settings dialog
+ *     instance. Open Settings dialog.
+ */
+
+void MainWindow::openMainSettingsDialog()
+{
+    QList<InputDevice *> *devices = new QList<InputDevice *>(m_joysticks->values());
+    MainSettingsDialog *dialog = new MainSettingsDialog(m_settings, devices, this);
+    connect(dialog, &MainSettingsDialog::changeLanguage, this, &MainWindow::changeLanguage);
+
+    if (appWatcher != nullptr)
+    {
+#if defined(WITH_X11)
+        if (QApplication::platformName() == QStringLiteral("xcb"))
+        {
+            connect(dialog, &MainSettingsDialog::accepted, appWatcher, &AutoProfileWatcher::syncProfileAssignment);
+            connect(dialog, &MainSettingsDialog::accepted, this, &MainWindow::checkAutoProfileWatcherTimer);
+            connect(dialog, &MainSettingsDialog::rejected, this, &MainWindow::checkAutoProfileWatcherTimer);
+            appWatcher->stopTimer();
+            qDebug() << "Stopping appWatcher in openMainSettingsDialog";
+        }
+#elif defined(Q_OS_WIN)
+        connect(dialog, &MainSettingsDialog::accepted, appWatcher, &AutoProfileWatcher::syncProfileAssignment);
+        connect(dialog, &MainSettingsDialog::accepted, this, &MainWindow::checkAutoProfileWatcherTimer);
+        connect(dialog, &MainSettingsDialog::rejected, this, &MainWindow::checkAutoProfileWatcherTimer);
+        appWatcher->stopTimer();
+#endif
+    }
+
+    connect(dialog, &MainSettingsDialog::accepted, this, &MainWindow::populateTrayIcon);
+    connect(dialog, &MainSettingsDialog::accepted, this, &MainWindow::checkHideEmptyOption);
+
+    dialog->show();
+}
+
+/**
+ * @brief Change language used by the application.
+ * @param Language code
+ */
+void MainWindow::changeLanguage(QString language)
+{
+    if ((m_translator != nullptr) && (m_appTranslator != nullptr))
+    {
+        PadderCommon::reloadTranslations(m_translator, m_appTranslator, language);
+    }
+}
+
+/**
+ * @brief Check if the program should really quit or if it should
+ *     be minimized.
+ * @param QCloseEvent
+ */
+void MainWindow::closeEvent(QCloseEvent *event)
+{
+    bool closeToTray = m_settings->value("CloseToTray", false).toBool();
+    if (closeToTray && QSystemTrayIcon::isSystemTrayAvailable() && showTrayIcon)
+    {
+        event->ignore();
+        this->hideWindow();
+        return;
+    } else
+    {
+        event->ignore();
+        quitProgram();
+        return;
+    }
+
+    QMainWindow::closeEvent(event);
+}
+
+/**
+ * @brief Show abstracted controller dialog for use in SDL 1.2. No longer
+ *     used for versions of the program running SDL 2. In SDL 2,
+ *     the Game Controller API is being used instead.
+ */
+void MainWindow::showStickAssignmentDialog()
+{
+    int index = ui->tabWidget->currentIndex();
+    if (index >= 0)
+    {
+        JoyTabWidget *joyTab = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(index)); // static_cast
+        Joystick *joystick = qobject_cast<Joystick *>(joyTab->getJoystick());              // static_cast
+
+        AdvanceStickAssignmentDialog *dialog = new AdvanceStickAssignmentDialog(joystick, this);
+        connect(dialog, &AdvanceStickAssignmentDialog::finished, joyTab, &JoyTabWidget::fillButtons);
+        dialog->show();
+    }
+}
+
+/**
+ * @brief Display a version of the tray menu that shows all recent profiles for
+ *    all controllers in one list.
+ */
+void MainWindow::singleTrayProfileMenuShow()
+{
+    if (!getProfileActions().isEmpty())
+    {
+        QMapIterator<int, QList<QAction *>> mapIter(getProfileActions());
+        while (mapIter.hasNext())
+        {
+            mapIter.next();
+            QList<QAction *> menuactions = mapIter.value();
+            QListIterator<QAction *> listiter(menuactions);
+            while (listiter.hasNext())
+            {
+                QAction *action = listiter.next();
+                action->setChecked(false);
+
+                QHash<QString, QVariant> tempmap = action->data().toHash();
+                QHashIterator<QString, QVariant> iter(tempmap);
+                while (iter.hasNext())
+                {
+                    iter.next();
+                    int joyindex = iter.key().toInt();
+                    int configindex = iter.value().toInt();
+                    JoyTabWidget *widget = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(joyindex)); // static_cast
+
+                    if (configindex == widget->getCurrentConfigIndex())
+                    {
+                        action->setChecked(true);
+
+                        if (widget->getJoystick()->isDeviceEdited())
+                        {
+                            action->setIcon(
+                                PadderCommon::loadIcon("document-save-as", ":/images/actions/document_save_as.png"));
+                        } else if (!action->icon().isNull())
+                        {
+                            action->setIcon(QIcon());
+                        }
+                    } else if (!action->icon().isNull())
+                    {
+                        action->setIcon(QIcon());
+                    }
+
+                    if (action->text() != widget->getConfigName(configindex))
+                    {
+                        action->setText(widget->getConfigName(configindex));
+                    }
+                }
+            }
+        }
+    }
+}
+
+void MainWindow::profileTrayActionTriggered(QAction *action, bool checked)
+{ // Obtaining the selected config
+    QHash<QString, QVariant> tempmap = action->data().toHash();
+    QHashIterator<QString, QVariant> iter(tempmap);
+
+    while (iter.hasNext())
+    {
+        iter.next();
+
+        // Fetching indicies and tab associated with the current joypad
+        int joyindex = iter.key().toInt();
+        int configindex = iter.value().toInt();
+        JoyTabWidget *widget = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(joyindex)); // static_cast
+
+        if(!widget)continue;
+        // Selecting the active item is idempotent. Pause has a separate action.
+        if(!checked||widget->getCurrentConfigIndex()==configindex){
+            action->setChecked(widget->getCurrentConfigIndex()==configindex);
+            continue;
+        }
+        widget->setCurrentConfig(configindex);
+    }
+}
+
+void MainWindow::checkHideEmptyOption()
+{
+    for (int i = 0; i < ui->tabWidget->count(); i++)
+    {
+        JoyTabWidget *tab = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(i)); // static_cast
+        if (tab != nullptr)
+        {
+            tab->checkHideEmptyOption();
+        }
+    }
+}
+
+#ifdef Q_OS_WIN
+
+/**
+ * @brief Check if user really wants to restart the program with elevated
+ *     privileges. If yes, attempt to restart the program.
+ */
+void MainWindow::restartAsElevated()
+{
+    QMessageBox msg;
+    msg.setStandardButtons(QMessageBox::Yes | QMessageBox::No);
+    msg.setWindowTitle(tr("Run as Administrator?"));
+    msg.setText(tr("Are you sure that you want to run this program as Adminstrator?"
+                   "\n\n"
+                   "Some games run as Administrator which will cause events generated by antimicro "
+                   "to not be used by those games unless antimicro is also run "
+                   "as the Adminstrator. "
+                   "This is due to permission problems caused by User Account "
+                   "Control (UAC) options in Windows Vista and later."));
+
+    QIcon uacIcon = QApplication::style()->standardIcon(QStyle::SP_VistaShield);
+    msg.button(QMessageBox::Yes)->setIcon(uacIcon);
+
+    int result = msg.exec();
+    if (result == QMessageBox::Yes)
+    {
+        bool result = WinExtras::elevateAntiMicro();
+        if (result)
+        {
+            qApp->quit();
+        } else
+        {
+            msg.setStandardButtons(QMessageBox::Close);
+            msg.setWindowTitle(tr("Failed to elevate program"));
+            msg.setText(tr("Failed to restart this program as the Administrator"));
+            msg.exec();
+        }
+    }
+}
+#endif
+
+void MainWindow::propogateMappingUpdate(QString mapping, InputDevice *device) { emit mappingUpdated(mapping, device); }
+
+void MainWindow::testMappingUpdateNow(int index, InputDevice *device)
+{
+    QWidget *tab = ui->tabWidget->widget(index);
+    if (tab != nullptr)
+    {
+        ui->tabWidget->removeTab(index);
+        delete tab;
+        tab = nullptr;
+    }
+
+    JoyTabWidget *tabwidget = new JoyTabWidget(device, m_settings, this);
+    QString joytabName = device->getSDLName();
+    joytabName.append(" ").append(tr("(%1)").arg(device->getName()));
+    ui->tabWidget->insertTab(index, tabwidget, joytabName);
+    tabwidget->refreshButtons();
+    ui->tabWidget->setCurrentIndex(index);
+
+    connect(tabwidget, &JoyTabWidget::namesDisplayChanged, this,
+            [this, tabwidget](bool displayNames) { propogateNameDisplayStatus(tabwidget, displayNames); });
+
+    connect(tabwidget, &JoyTabWidget::mappingUpdated, this, &MainWindow::propogateMappingUpdate);
+
+    if (showTrayIcon)
+    {
+        connect(tabwidget, &JoyTabWidget::joystickConfigChanged, this, &MainWindow::populateTrayIcon);
+        populateTrayIcon();
+    }
+}
+
+void MainWindow::removeJoyTab(SDL_JoystickID deviceID)
+{
+    bool found = false;
+    for (int i = 0; (i < ui->tabWidget->count()) && !found; i++)
+    {
+        JoyTabWidget *tab = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(i)); // static_cast
+        if ((tab != nullptr) && (deviceID == tab->getJoystick()->getSDLJoystickID()))
+        {
+            // Save most recent profile list to settings before removing tab.
+            tab->saveDeviceSettings();
+
+            // Remove flash event connections between buttons and
+            // the tab before deleting tab.
+            ui->tabWidget->disableFlashes(tab->getJoystick());
+            ui->tabWidget->removeTab(i);
+            QPointer<InputDevice> removed=tab->getJoystick();
+            delete tab;
+            if(removed)QMetaObject::invokeMethod(removed.data(), "finalRemoval", Qt::QueuedConnection);
+            tab = nullptr;
+            found = true;
+        }
+    }
+
+    // Refresh tab text to reflect new index values.
+    for (int i = 0; i < ui->tabWidget->count(); i++)
+    {
+        JoyTabWidget *tab = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(i)); // static_cast
+        if (tab != nullptr)
+        {
+            InputDevice *device = tab->getJoystick();
+            QString joytabName = device->getSDLName();
+            joytabName.append(" ").append(tr("(%1)").arg(device->getName()));
+            ui->tabWidget->setTabText(i, joytabName);
+        }
+    }
+
+    if (showTrayIcon)
+        populateTrayIcon();
+
+    if (ui->tabWidget->count() == 0)
+    {
+        ui->stackedWidget->setCurrentIndex(0);
+    }
+}
+
+void MainWindow::addJoyTab(InputDevice *device)
+{
+    JoyTabWidget *tabwidget = new JoyTabWidget(device, m_settings, this);
+    QString joytabName = device->getSDLName();
+    joytabName.append(" ").append(tr("(%1)").arg(device->getName()));
+    ui->tabWidget->addTab(tabwidget, joytabName);
+    tabwidget->loadDeviceSettings();
+    tabwidget->refreshButtons();
+
+    // Refresh tab text to reflect new index values.
+    for (int i = 0; i < ui->tabWidget->count(); i++)
+    {
+        JoyTabWidget *tab = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(i)); // static_cast
+        if (tab != nullptr)
+        {
+            InputDevice *device_in_loop = tab->getJoystick();
+            QString joytabName_in_loop = device_in_loop->getSDLName();
+            joytabName_in_loop.append(" ").append(tr("(%1)").arg(device_in_loop->getName()));
+            ui->tabWidget->setTabText(i, joytabName_in_loop);
+        }
+    }
+
+    connect(tabwidget, &JoyTabWidget::namesDisplayChanged, this,
+            [this, tabwidget](bool displayNames) { propogateNameDisplayStatus(tabwidget, displayNames); });
+
+    connect(tabwidget, &JoyTabWidget::mappingUpdated, this, &MainWindow::propogateMappingUpdate);
+    if (showTrayIcon)
+    {
+        connect(tabwidget, &JoyTabWidget::joystickConfigChanged, this, &MainWindow::populateTrayIcon);
+        populateTrayIcon();
+    }
+
+    ui->stackedWidget->setCurrentIndex(1);
+}
+
+void MainWindow::autoprofileLoad(AutoProfileInfo *info)
+{
+    if (info != nullptr)
+    {
+        qDebug() << QString("Auto-switching to profile \"%1\".").arg(info->getProfileLocation());
+    } else
+    {
+        qCritical() << QString("Auto-switching to nullptr profile!");
+    }
+#if defined(WITH_X11) || defined(Q_OS_WIN)
+    #if defined(WITH_X11)
+    if (QApplication::platformName() != QStringLiteral("xcb"))
+        return;
+    #endif
+
+    for (int i = 0; i < ui->tabWidget->count(); i++)
+    {
+        JoyTabWidget *widget = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(i)); // static_cast
+
+        if (widget != nullptr)
+        {
+            // if (info->getGUID() == "all")
+            if (info->getUniqueID() == "all")
+            {
+                // If the all option for a Default profile was found,
+                // first check for controller specific associations. If one exists,
+                // skip changing the profile on the controller. A later call will
+                // be used to switch the profile for that controller.
+                QList<AutoProfileInfo *> *customs = appWatcher->getCustomDefaults();
+                bool found = false;
+                QListIterator<AutoProfileInfo *> iter(*customs);
+
+                while (iter.hasNext())
+                {
+                    AutoProfileInfo *tempinfo = iter.next();
+
+                    //                    if (tempinfo->getGUID() == widget->getJoystick()->getGUIDString() &&
+                    if (tempinfo->getUniqueID() == widget->getJoystick()->getUniqueIDString() && info->isCurrentDefault())
+                    {
+                        found = true;
+                        iter.toBack();
+                        qDebug() << "autoProfileInfo has the same GUID as GUID of joystick and the autoProfile is "
+                                    "default. Found = true.";
+                    }
+                }
+
+                delete customs;
+                customs = nullptr;
+
+                // Check if profile has already been switched for a particular
+                // controller.
+                if (!found)
+                {
+                    //                    QString tempguid = widget->getJoystick()->getGUIDString();
+                    //                    if (appWatcher->isGUIDLocked(tempguid))
+
+                    QString tempguid = widget->getJoystick()->getUniqueIDString();
+
+                    if (appWatcher->isUniqueIDLocked(tempguid))
+                    {
+                        found = true;
+                        qDebug() << "GUID is locked in appWatcher. Found = true.";
+                    }
+                }
+
+                if (!found)
+                {
+                    // If the profile location is empty, assume
+                    // that an empty profile should get loaded.
+                    if (info->getProfileLocation().isEmpty())
+                    {
+                        widget->setCurrentConfig(0);
+                        qDebug() << "profile location is empty. setCurrentConfig(0)";
+                    } else
+                    {
+                        widget->loadConfigFile(info->getProfileLocation());
+                        qDebug() << "loaded config file for current AutoLoadInfo";
+                    }
+                }
+            }
+            // else if (info->getGUID() == widget->getJoystick()->getStringIdentifier())
+            else if (info->getUniqueID() == widget->getJoystick()->getStringIdentifier())
+            {
+                // qDebug() << "GUID of AutoProfileInfo: " << info->getGUID() << " == string identifier of
+                // AutoProfileInfo: " << widget->getJoystick()->getStringIdentifier();
+                qDebug() << "GUID of AutoProfileInfo: " << info->getUniqueID()
+                         << " == string identifier of AutoProfileInfo: " << widget->getJoystick()->getStringIdentifier();
+
+                if (info->getProfileLocation().isEmpty())
+                {
+                    qDebug() << "profile location of AutoProfileInfo is empty. Set first config";
+                    widget->setCurrentConfig(0);
+                } else
+                {
+                    qDebug() << "load config file for AutoProfileInfo";
+                    widget->loadConfigFile(info->getProfileLocation());
+                }
+            }
+        }
+    }
+
+#endif
+}
+
+void MainWindow::checkAutoProfileWatcherTimer()
+{
+#if defined(WITH_X11) || defined(Q_OS_WIN)
+    #if defined(WITH_X11)
+    if (QApplication::platformName() != QStringLiteral("xcb"))
+        return;
+    #endif
+
+    QString autoProfileActive = m_settings->value("AutoProfiles/AutoProfilesActive", "0").toString();
+    if (autoProfileActive == "1")
+    {
+        appWatcher->startTimer();
+        qDebug() << "Started timer for appWatcher";
+    } else
+    {
+        appWatcher->stopTimer();
+        qDebug() << "Stopped timer for appWatcher";
+    }
+#endif
+}
+
+void MainWindow::showBatteryLevel(SDL_JoystickPowerLevel powerLevSDL, QString batteryLev, QString percent,
+                                  InputDevice *device)
+{
+    if (SDL_JoystickCurrentPowerLevel(device->getJoyHandle()) == powerLevSDL)
+    {
+        QResource batteryFile(":/images/battery-low-level.png");
+        QPixmap pm(30, 30);
+        pm.load(batteryFile.absoluteFilePath());
+
+        QMessageBox msgBox;
+        msgBox.setWindowTitle(tr("%1 battery").arg(batteryLev));
+        msgBox.setIconPixmap(pm);
+        msgBox.setText(tr("Battery level is less than %1").arg(percent));
+        msgBox.setInformativeText(
+            tr("Device number: %1\nDevice name: %2").arg(device->getRealJoyNumber()).arg(device->getSDLName()));
+        msgBox.setStandardButtons(QMessageBox::Ok);
+        msgBox.setDefaultButton(QMessageBox::Ok);
+        msgBox.exec();
+    }
+}
+
+#ifdef CHECK_FOR_UPDATES
+void MainWindow::networkManagerFinished(QNetworkReply *reply)
+{
+    int status_code = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
+    if (status_code != 200)
+    {
+        WARN() << "Invalid REST response status code: " << status_code;
+        VERBOSE() << "Supports SSL: " << (QSslSocket::supportsSsl() ? "true " : "false ")
+                  << QSslSocket::sslLibraryBuildVersionString() << QSslSocket::sslLibraryVersionString();
+        return;
+    }
+    QJsonDocument json = QJsonDocument::fromJson(reply->readAll());
+    QJsonObject doc = json.object();
+    QString latest_version = doc["tag_name"].toString().split("-")[0]; // remove notes from versions like 3.2.1-debug
+    DEBUG() << "Latest version: " << latest_version << " Installed version: " << PadderCommon::programVersion;
+    if (latest_version != PadderCommon::programVersion && latest_version.length())
+    {
+        INFO() << "Update to: " << latest_version << " is available.";
+        ui->updateButton->setVisible(true);
+        ui->updateButton->setText(tr("Update to %1 available").arg(latest_version));
+        connect(ui->updateButton, &QPushButton::clicked, this, &MainWindow::updateButtonPressed);
+    }
+}
+
+void MainWindow::updateButtonPressed()
+{
+    INFO() << "Opening update website";
+    QDesktopServices::openUrl(QUrl("https://github.com/antiMicroX/antimicrox/releases/latest"));
+}
+
+#endif
+
+/**
+ * @brief Select appropriate tab that has a device with the specified GUID.
+ * @param GUID of joystick device.
+ */
+void MainWindow::selectControllerJoyTab(QString GUID)
+{
+    if (!GUID.isEmpty())
+    {
+        InputDevice *device = nullptr;
+        QMapIterator<SDL_JoystickID, InputDevice *> deviceIter(*m_joysticks);
+
+        while (deviceIter.hasNext())
+        {
+            deviceIter.next();
+            InputDevice *tempDevice = deviceIter.value();
+
+            if (tempDevice && (GUID == tempDevice->getStringIdentifier()))
+            {
+                device = tempDevice;
+                deviceIter.toBack();
+            }
+        }
+
+        if (device != nullptr)
+        {
+            qDebug() << "InputDevice was not a null pointer in selectControllerJoyTab of GUID";
+
+            ui->tabWidget->setCurrentIndex(device->getJoyNumber());
+        } else
+        {
+            qDebug() << "InputDevice was a NULL POINTER in selectControllerJoyTab of GUID";
+        }
+    }
+}
+
+void MainWindow::changeWindowStatus()
+{ // Check flags to see if user requested for the main window and the tray icon
+    // to not be displayed.
+
+    if (m_graphical)
+    {
+        bool launchInTraySetting = m_settings->runtimeValue("LaunchInTray", false).toBool();
+        if (!m_cmdutility->isHiddenRequested() && (!launchInTraySetting || !QSystemTrayIcon::isSystemTrayAvailable()))
+        {
+            show();
+        } else if (m_cmdutility->isHiddenRequested() && m_cmdutility->isTrayHidden())
+        {
+            // Window should already be hidden but make sure
+            // to disable flashing buttons.
+            hideWindow();
+
+            setEnabled(false); // Should already be disabled. Do it again just to be sure.
+        } else if (m_cmdutility->isHiddenRequested() || launchInTraySetting)
+        {
+            // Window should already be hidden but make sure
+            // to disable flashing buttons.
+            hideWindow();
+
+            setEnabled(true);
+        }
+    }
+}
+
+bool MainWindow::getGraphicalStatus() { return m_graphical; }
+
+void MainWindow::setTranslator(QTranslator *translator) { m_translator = translator; }
+
+QTranslator *MainWindow::getTranslator() const { return m_translator; }
+
+void MainWindow::setAppTranslator(QTranslator *translator) { m_appTranslator = translator; }
+
+QTranslator *MainWindow::getAppTranslator() const { return m_appTranslator; }
+
+void MainWindow::retranslateUi() { ui->retranslateUi(this); setWindowTitle("HandleX"); }
+
+void MainWindow::refreshTabHelperThreads()
+{
+    for (int i = 0; i < ui->tabWidget->count(); i++)
+    {
+        JoyTabWidget *widget = qobject_cast<JoyTabWidget *>(ui->tabWidget->widget(i));
+        if (widget != nullptr)
+        {
+            widget->refreshHelperThread();
+        }
+    }
+}
+
+QMap<int, QList<QAction *>> const &MainWindow::getProfileActions() { return profileActions; }
+
+bool MainWindow::isKeypadUnlocked()
+{
+    if (m_settings == nullptr)
+        return false;
+
+    return m_settings->value("AttachNumKeypad", false).toBool();
+}
+
+bool MainWindow::eventFilter(QObject *obj, QEvent *event)
+{
+    if (event->type() == QEvent::Hide && (obj != nullptr))
+    {
+        obj->deleteLater();
+    }
+
+    return false;
+}
+
+void MainWindow::convertGUIDtoUniqueID(InputDevice *currentDevice, QString controlEntryLastSelectedGUID)
+{
+    int exec = QMessageBox::information(
+        this, tr("Reading old profile"),
+        tr("This profile uses controllers' GUID numbers. Would you like to change GUID numbers to UniqueID in this file for "
+           "use in identical gamecontrollers? Such old file cannot be loaded in antimicrox since version 2.25"),
+        QMessageBox::Yes, QMessageBox::No);
+
+    switch (exec)
+    {
+    case QMessageBox::Yes: {
+        QFile data(m_settings->value(controlEntryLastSelectedGUID).toString());
+        QString dataText;
+
+        if (!data.open(QIODevice::Text | QIODevice::ReadOnly))
+        {
+            qWarning() << "Unable to open profile for GUID conversion:" << data.fileName();
+            return;
+        }
+
+        dataText = data.readAll();
+
+        QRegularExpression re(currentDevice->getGUIDString());
+        QString replacementText(currentDevice->getUniqueIDString());
+
+        dataText.replace(re, replacementText);
+
+        QFile newData(m_settings->value(controlEntryLastSelectedGUID).toString());
+
+        if (newData.open(QFile::WriteOnly | QFile::Truncate))
+        {
+            QTextStream out(&newData);
+            out << dataText;
+        } else
+            WARN() << "Could not open file: " << newData.fileName();
+
+        newData.close();
+
+        break;
+    }
+    }
+}
+
+void MainWindow::checkEachTenMinutesBattery(QMap<SDL_JoystickID, InputDevice *> *joysticks)
+{
+    QMapIterator<SDL_JoystickID, InputDevice *> deviceIter(*joysticks);
+
+    bool notify_about_empty_battery = m_settings->value("Notifications/notify_about_empty_battery", true).toBool();
+    bool notify_about_low_battery = m_settings->value("Notifications/notify_about_low_battery", true).toBool();
+    while (deviceIter.hasNext())
+    {
+        deviceIter.next();
+        InputDevice *tempDevice = deviceIter.value();
+
+        if (notify_about_low_battery)
+            showBatteryLevel(SDL_JOYSTICK_POWER_LOW, "Low", "20%", tempDevice);
+        if (notify_about_empty_battery)
+            showBatteryLevel(SDL_JOYSTICK_POWER_EMPTY, "Empty", "5%", tempDevice);
+    }
+}

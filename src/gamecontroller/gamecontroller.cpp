@@ -1,0 +1,388 @@
+/* antimicrox Gamepad to KB+M event mapper
+ * Copyright (C) 2015 Travis Nickles <nickles.travis@gmail.com>
+ * Copyright (C) 2020 Jagoda Górska <juliagoda.pl@protonmail.com>
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, either version 3 of the License, or
+ * (at your option) any later version.
+
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU General Public License for more details.
+
+ * You should have received a copy of the GNU General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+#include "gamecontroller.h"
+
+#include "antimicrosettings.h"
+#include "common.h"
+#include "gamecontrollerdpad.h"
+#include "gamecontrollerset.h"
+#include "globalvariables.h"
+#include "joybuttontypes/joycontrolstickbutton.h"
+#include "joycontrolstick.h"
+
+#include <cmath>
+
+#include <QDebug>
+#include <QRegularExpression>
+#include <QXmlStreamReader>
+#include <QXmlStreamWriter>
+#include <utility>
+
+GameController::GameController(SDL_GameController *controller, int deviceIndex, AntiMicroSettings *settings,
+                               int counterUniques, QObject *parent)
+    : InputDevice(SDL_GameControllerGetJoystick(controller), deviceIndex, settings, parent)
+{
+    this->controller = controller;
+    this->counterUniques = counterUniques;
+
+    SDL_Joystick *joyhandle = SDL_GameControllerGetJoystick(controller);
+    joystickID = SDL_JoystickInstanceID(joyhandle);
+#if SDL_VERSION_ATLEAST(2, 0, 16)
+    m_controller_type = SDL_GameControllerGetType(controller);
+#else
+    m_controller_type = SDL_CONTROLLER_TYPE_UNKNOWN;
+#endif
+
+    enableSensors();
+    for (int i = 0; i < GlobalVariables::InputDevice::NUMBER_JOYSETS; i++)
+    {
+        GameControllerSet *controllerset = new GameControllerSet(this, i, this);
+        getJoystick_sets().insert(i, controllerset);
+        enableSetConnections(controllerset);
+    }
+    INFO() << "Created new GameController:\n" << getDescription();
+}
+
+QString GameController::getName()
+{
+    return QString(tr("Game Controller")).append(" ").append(QString::number(getRealJoyNumber()));
+}
+
+QString GameController::getSDLName()
+{
+    QString temp = QString();
+
+    if (controller != nullptr)
+    {
+        temp = SDL_GameControllerName(controller);
+    }
+
+    return temp;
+}
+
+QString GameController::getXmlName() const { return GlobalVariables::GameController::xmlName; }
+
+QString GameController::getGUIDString() const { return getRawGUIDString(); }
+
+QString GameController::getVendorString() const { return getRawVendorString(); }
+
+QString GameController::getProductIDString() const { return getRawProductIDString(); }
+
+QString GameController::getSerialString() const
+{
+    QString temp = QString();
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+    if (controller != nullptr)
+    {
+        const char *serial = SDL_GameControllerGetSerial(controller);
+        temp = QString(serial).remove(QRegularExpression("[^A-Za-z0-9]"));
+    }
+#endif
+    return temp;
+}
+
+QString GameController::getUniqueIDString() const { return getRawUniqueIDString(); }
+
+QString GameController::getProductVersion() const { return getRawProductVersion(); }
+
+QString GameController::getRawGUIDString() const
+{
+    QString temp = QString();
+
+    if (controller != nullptr)
+    {
+        SDL_Joystick *joyhandle = SDL_GameControllerGetJoystick(controller);
+
+        if (joyhandle != nullptr)
+        {
+            SDL_JoystickGUID tempGUID = SDL_JoystickGetGUID(joyhandle);
+            char guidString[65] = {'0'};
+            SDL_JoystickGetGUIDString(tempGUID, guidString, sizeof(guidString));
+            temp = QString(guidString);
+        }
+    }
+
+    return temp;
+}
+
+QString GameController::getRawVendorString() const
+{
+    QString temp = QString();
+
+    if (controller != nullptr)
+    {
+        Uint16 tempVendor = SDL_GameControllerGetVendor(controller);
+        char buffer[50];
+        sprintf(buffer, "%u", tempVendor);
+
+        temp = QString(buffer);
+    }
+
+    return temp;
+}
+
+QString GameController::getRawProductIDString() const
+{
+    QString temp = QString();
+
+    if (controller != nullptr)
+    {
+        Uint16 tempProduct = SDL_GameControllerGetProduct(controller) + counterUniques;
+        char buffer[50];
+        sprintf(buffer, "%u", tempProduct);
+
+        temp = QString(buffer);
+    }
+
+    return temp;
+}
+
+QString GameController::getRawProductVersion() const
+{
+    QString temp = QString();
+
+    if (controller != nullptr)
+    {
+        Uint16 tempProductVersion = SDL_GameControllerGetProductVersion(controller);
+        char buffer[50];
+        sprintf(buffer, "%u", tempProductVersion);
+
+        temp = QString(buffer);
+    }
+
+    return temp;
+}
+
+QString GameController::getRawUniqueIDString() const
+{
+    return (getRawGUIDString() + getRawVendorString() + getRawProductIDString() + getSerialString());
+}
+
+void GameController::closeSDLDevice()
+{
+    // Detached SDL devices still own a reference and their OS handles.
+    if (controller != nullptr)
+    {
+        SDL_GameControllerClose(controller);
+        controller = nullptr;
+        clearJoyHandle();
+    }
+}
+
+int GameController::getNumberRawButtons() { return SDL_CONTROLLER_BUTTON_MAX; }
+
+int GameController::getNumberRawAxes() { return SDL_CONTROLLER_AXIS_MAX; }
+
+/**
+ * @brief Queries the data rate of the given sensor from SDL.
+ * @returns Data rate in events per second or zero if data rate is unavailable.
+ */
+double GameController::getRawSensorRate(JoySensorType type)
+{
+    double rate = 0;
+#if SDL_VERSION_ATLEAST(2, 0, 16)
+    if (type == ACCELEROMETER)
+        rate = SDL_GameControllerGetSensorDataRate(controller, SDL_SENSOR_ACCEL);
+    else if (type == GYROSCOPE)
+        rate = SDL_GameControllerGetSensorDataRate(controller, SDL_SENSOR_GYRO);
+#endif
+    if (qFuzzyIsNull(rate))
+        WARN() << "Sensor rate is zero. Some calculations may be inaccurate!";
+    return rate;
+}
+
+/**
+ * @brief Queries if the hardware has the given sensor type.
+ * @returns True if the sensor is present, false otherwise.
+ */
+bool GameController::hasRawSensor(JoySensorType type)
+{
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+    if (type == ACCELEROMETER)
+        return SDL_GameControllerHasSensor(controller, SDL_SENSOR_ACCEL);
+    else if (type == GYROSCOPE)
+        return SDL_GameControllerHasSensor(controller, SDL_SENSOR_GYRO);
+#endif
+    return false;
+}
+
+int GameController::getNumberRawHats() { return 0; }
+
+void GameController::setCounterUniques(int counter) { counterUniques = counter; }
+
+QString GameController::getBindStringForAxis(int index, bool)
+{
+    QString temp = QString();
+
+    SDL_GameControllerButtonBind bind =
+        SDL_GameControllerGetBindForAxis(controller, static_cast<SDL_GameControllerAxis>(index));
+
+    if (bind.bindType == SDL_CONTROLLER_BINDTYPE_BUTTON)
+    {
+        temp.append(QString("Button %1").arg(bind.value.button));
+    } else if (bind.bindType == SDL_CONTROLLER_BINDTYPE_AXIS)
+    {
+        temp.append(QString("Axis %1").arg(bind.value.axis + 1));
+    }
+
+    return temp;
+}
+
+QString GameController::getBindStringForButton(int index, bool trueIndex)
+{
+    QString temp = QString();
+
+    SDL_GameControllerButtonBind bind =
+        SDL_GameControllerGetBindForButton(controller, static_cast<SDL_GameControllerButton>(index));
+
+    int offset = trueIndex ? 0 : 1;
+    int bindInt = static_cast<int>(bind.bindType);
+
+    switch (bindInt)
+    {
+    case SDL_CONTROLLER_BINDTYPE_BUTTON:
+        temp.append(QString("Button %1").arg(bind.value.button + offset));
+        break;
+
+    case SDL_CONTROLLER_BINDTYPE_AXIS:
+        temp.append(QString("Axis %1").arg(bind.value.axis + offset));
+        break;
+
+    case SDL_CONTROLLER_BINDTYPE_HAT:
+        temp.append(QString("Hat %1.%2").arg(bind.value.hat.hat + offset).arg(bind.value.hat.hat_mask));
+        break;
+    }
+
+    return temp;
+}
+
+SDL_GameControllerButtonBind GameController::getBindForAxis(int index)
+{
+    return SDL_GameControllerGetBindForAxis(controller, static_cast<SDL_GameControllerAxis>(index));
+}
+
+SDL_GameControllerButtonBind GameController::getBindForButton(int index)
+{
+    return SDL_GameControllerGetBindForButton(controller, static_cast<SDL_GameControllerButton>(index));
+}
+
+void GameController::buttonClickEvent(int) {}
+
+void GameController::buttonReleaseEvent(int) {}
+
+void GameController::enableSensors()
+{
+#if SDL_VERSION_ATLEAST(2, 0, 14)
+    if (SDL_GameControllerHasSensor(controller, SDL_SENSOR_GYRO))
+    {
+        SDL_GameControllerSetSensorEnabled(controller, SDL_SENSOR_GYRO, SDL_TRUE);
+    }
+
+    if (SDL_GameControllerHasSensor(controller, SDL_SENSOR_ACCEL))
+    {
+        SDL_GameControllerSetSensorEnabled(controller, SDL_SENSOR_ACCEL, SDL_TRUE);
+    }
+#endif
+}
+
+void GameController::axisActivatedEvent(int, int, int) {}
+
+SDL_JoystickID GameController::getSDLJoystickID() { return joystickID; }
+
+/**
+ * @brief Check if device is using the SDL Game Controller API
+ * @return Status showing if device is using the Game Controller API
+ */
+bool GameController::isGameController() { return true; }
+
+/**
+ * @brief Check if GUID passed matches the expected GUID for a device.
+ *     Needed for xinput GUID abstraction.
+ * @param GUID string
+ * @return if GUID is considered a match.
+ */
+// bool GameController::isRelevantGUID(QString tempGUID)
+//{
+//    return InputDevice::isRelevantGUID(tempGUID);
+//}
+
+bool GameController::isRelevantUniqueID(QString tempUniqueID)
+{
+    return InputDevice::isRelevantUniqueID(std::move(tempUniqueID));
+}
+
+void GameController::rawButtonEvent(int index, bool pressed)
+{
+    bool knownbutton = getRawbuttons().contains(index);
+
+    if (!knownbutton && pressed)
+    {
+        rawbuttons.insert(index, pressed);
+        emit rawButtonClick(index);
+    } else if (knownbutton && !pressed)
+    {
+        rawbuttons.remove(index);
+        emit rawButtonRelease(index);
+    }
+}
+
+void GameController::rawAxisEvent(int index, int value)
+{
+    bool knownaxis = getAxisvalues().contains(index);
+
+    if (!knownaxis && (fabs(value) > rawAxisDeadZone))
+    {
+        axisvalues.insert(index, value);
+        emit rawAxisActivated(index, value);
+    } else if (knownaxis && (fabs(value) < rawAxisDeadZone))
+    {
+        axisvalues.remove(index);
+        emit rawAxisReleased(index, value);
+    }
+
+    emit rawAxisMoved(index, value);
+}
+
+void GameController::rawDPadEvent(int index, int value)
+{
+    bool knowndpad = getDpadvalues().contains(index);
+
+    if (!knowndpad && (value != 0))
+    {
+        dpadvalues.insert(index, value);
+        emit rawDPadButtonClick(index, value);
+    } else if (knowndpad && (value == 0))
+    {
+        dpadvalues.remove(index);
+        emit rawDPadButtonRelease(index, value);
+    }
+}
+
+QHash<int, bool> const &GameController::getRawbuttons() { return rawbuttons; }
+
+QHash<int, int> const &GameController::getAxisvalues() { return axisvalues; }
+
+QHash<int, int> const &GameController::getDpadvalues() { return dpadvalues; }
+
+SDL_GameController *GameController::getController() const { return controller; }
+
+/**
+ * @brief Returns the current controller model.
+ */
+SDL_GameControllerType GameController::getControllerType() const { return m_controller_type; }
